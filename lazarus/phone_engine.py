@@ -1232,6 +1232,8 @@ def run_phone_worker(app, src: dict, out_dir: str, want_cats: set, resume_cp=Non
                 cur_dir_frac = 0.0
                 return all_ok
 
+            dir_fail_counts = {}
+
             def _walk_phone_dir(cur_path: str, rel_path: str, depth: int = 0, allow_cache: bool = True) -> bool:
                 nonlocal dirs_done, stage_dirs_done
                 if depth > 14 or app.stop_flag.is_set() or disconnected:
@@ -1249,7 +1251,16 @@ def run_phone_worker(app, src: dict, out_dir: str, want_cats: set, resume_cp=Non
                 stage_dirs_done += 1
                 _post_live(rel_path or os.path.basename(cur_path) or "Телефон", force=(dirs_done <= 3))
                 dir_items, file_items, list_err = _list_dir_once(cur_path, rel_path, filter_files=True)
-                if list_err is not None or disconnected:
+                if list_err is not None:
+                    if depth >= 2 and rel_low and not app.stop_flag.is_set():
+                        dir_fail_counts[rel_low] = dir_fail_counts.get(rel_low, 0) + 1
+                        if dir_fail_counts[rel_low] >= 2:
+                            blocked_items.add(rel_low)
+                            cp_writer.maybe_save(_build_phone_cp, force=True)
+                            if not disconnected:
+                                return True
+                    return False
+                if disconnected:
                     return False
 
                 files_ok = _handle_files(file_items, rel_path)
@@ -1282,7 +1293,7 @@ def run_phone_worker(app, src: dict, out_dir: str, want_cats: set, resume_cp=Non
 
             app.post_progress(2.0, "Подключение к памяти телефона...")
             reconnect_attempts = 0
-            max_reconnect_attempts = 8
+            max_reconnect_attempts = 20
 
             while not app.stop_flag.is_set():
                 disconnected = False
