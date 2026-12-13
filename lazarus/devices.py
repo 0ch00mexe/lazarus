@@ -6,10 +6,12 @@ import json
 import os
 import plistlib
 import re
+import shutil
+import subprocess
 import sys
 import threading
 
-from .utils import format_size, run_hidden_subprocess
+from .utils import clean_linux_subproc_env, format_size, run_hidden_subprocess
 
 _LINUX_SKIP_BLOCK_PREFIXES = ("loop", "zram", "sr", "fd", "ram", "dm-")
 
@@ -96,8 +98,49 @@ def find_huawei_hisuite_backup_dirs():
     return found
 
 
+def _parse_gio_mount_li_mtp(stdout: str) -> list:
+    """Parse `gio mount -li` to discover both mounted and unmounted MTP/gphoto2 phones.
+
+    Returns list of dicts: {name, uri, expected_gvfs_name}.
+    """
+    volumes = []
+    seen_uris = set()
+    cur_name = ""
+    for raw_line in (stdout or "").splitlines():
+        line = raw_line.strip()
+        m_vol = re.match(r"^(?:Volume|Mount)\(\d+\):\s*(.+?)(?:\s*->\s*(.+))?$", line)
+        if m_vol:
+            cur_name = m_vol.group(1).strip()
+            maybe_uri = (m_vol.group(2) or "").strip()
+            if maybe_uri.startswith(("mtp://", "gphoto2://")):
+                uri = maybe_uri.rstrip(",);")
+                if uri not in seen_uris:
+                    seen_uris.add(uri)
+                    host = re.sub(r"^(mtp|gphoto2)://", "", uri).strip("/")
+                    scheme = "gphoto2" if uri.startswith("gphoto2://") else "mtp"
+                    volumes.append({
+                        "name": cur_name if cur_name.lower() not in ("mtp", "gphoto2") else host,
+                        "uri": uri,
+                        "gvfs_name": f"{scheme}:host={host}",
+                    })
+            continue
+        m_act = re.match(r"^(?:activation_root|default_location)\s*=\s*((?:mtp|gphoto2)://[^\s'\"]+)", line)
+        if m_act:
+            uri = m_act.group(1).rstrip(",);")
+            if uri not in seen_uris:
+                seen_uris.add(uri)
+                host = re.sub(r"^(mtp|gphoto2)://", "", uri).strip("/")
+                scheme = "gphoto2" if uri.startswith("gphoto2://") else "mtp"
+                volumes.append({
+                    "name": cur_name if cur_name and cur_name.lower() not in ("mtp", "gphoto2") else host,
+                    "uri": uri,
+                    "gvfs_name": f"{scheme}:host={host}",
+                })
+    return volumes
+
+
 def _probe_linux_mtp_dirs_raw():
-    """Probe GVFS & KDE kio-fuse MTP mounts WITHOUT calling blocking stat()/realpath()."""
+    """Probe GVFS & KDE kio-fuse MTP mounts + auto-mount unmounted `gio mount -li` MTP phones."""
     found = []
     seen_paths = set()
     if not sys.platform.startswith("linux"):
@@ -121,33 +164,74 @@ def _probe_linux_mtp_dirs_raw():
             seen_paths.add(norm)
             found.append(path)
 
-    for uid in uids:
-        base = f"/run/user/{uid}"
-        gvfs = os.path.join(base, "gvfs")
+    def _scan_gvfs_and_kio():
+        for uid in uids:
+            base = f"/run/user/{uid}"
+            gvfs = os.path.join(base, "gvfs")
+            try:
+                for item in os.listdir(gvfs):
+                    if item.startswith(("mtp:", "gphoto2:")):
+                        _add_path(os.path.join(gvfs, item))
+            except OSError:
+                pass
+
+            # KDE Plasma / CachyOS kio-fuse MTP mounts
+            try:
+                for entry in os.listdir(base):
+                    if not entry.startswith("kio-fuse-"):
+                        continue
+                    mtp_root = os.path.join(base, entry, "mtp")
+                    try:
+                        for sub in os.listdir(mtp_root):
+                            _add_path(os.path.join(mtp_root, sub))
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+
+    _scan_gvfs_and_kio()
+
+    # On Hyprland / Sway / i3 / Arch without an open file manager, connected Android phones
+    # appear in `gio mount -li` as unmounted MTP volumes until `gio mount <uri>` is invoked.
+    gio_bin = shutil.which("gio")
+    if gio_bin and (not hasattr(os, "geteuid") or os.geteuid() != 0):
+        clean_env = clean_linux_subproc_env()
         try:
-            for item in os.listdir(gvfs):
-                if item.startswith(("mtp:", "gphoto2:")):
-                    _add_path(os.path.join(gvfs, item))
-        except OSError:
+            res = subprocess.run(
+                [gio_bin, "mount", "-li"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=3, env=clean_env,
+            )
+            if res.returncode == 0 and res.stdout:
+                vols = _parse_gio_mount_li_mtp(res.stdout)
+                primary_uid = uids[0] if uids else "1000"
+                primary_gvfs = f"/run/user/{primary_uid}/gvfs"
+                mounted_any = False
+                for v in vols:
+                    expected = os.path.join(primary_gvfs, v["gvfs_name"])
+                    if os.path.normpath(expected) in seen_paths:
+                        continue
+                    # Auto-mount the connected MTP volume so user never has to open a file manager!
+                    try:
+                        mres = subprocess.run(
+                            [gio_bin, "mount", v["uri"]],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            timeout=5, env=clean_env,
+                        )
+                        if mres.returncode == 0:
+                            mounted_any = True
+                    except Exception:
+                        pass
+                    _add_path(expected)
+                if mounted_any:
+                    _scan_gvfs_and_kio()
+        except Exception:
             pass
 
-        # KDE Plasma / CachyOS kio-fuse MTP mounts
-        try:
-            for entry in os.listdir(base):
-                if not entry.startswith("kio-fuse-"):
-                    continue
-                mtp_root = os.path.join(base, entry, "mtp")
-                try:
-                    for sub in os.listdir(mtp_root):
-                        _add_path(os.path.join(mtp_root, sub))
-                except OSError:
-                    pass
-        except OSError:
-            pass
     return found
 
 
-def find_linux_mtp_phone_dirs(timeout: float = 2.0):
+def find_linux_mtp_phone_dirs(timeout: float = 6.0):
     """Hard-timeout wrapper so a wedged GVFS/kio-fuse mount can never freeze discovery."""
     if not sys.platform.startswith("linux"):
         return []
@@ -396,7 +480,7 @@ def _list_linux_sources():
     # Run lsblk and MTP mount discovery concurrently
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         f_blk = pool.submit(_probe_lsblk)
-        f_mtp = pool.submit(find_linux_mtp_phone_dirs, 2.0)
+        f_mtp = pool.submit(find_linux_mtp_phone_dirs, 6.0)
         blockdevices = f_blk.result()
         mtp_dirs = f_mtp.result()
 
