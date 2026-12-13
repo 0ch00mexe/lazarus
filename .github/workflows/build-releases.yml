@@ -1,0 +1,261 @@
+name: Build Offline Desktop Releases — Лазарь (v8)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Версия релиза (например v8.1.0) — сразу появится в разделе Releases'
+        required: true
+        default: 'v8.1.0'
+        type: string
+      include_macos:
+        description: 'Собрать также версию для macOS (часто долго ждёт свободный Mac-раннер GitHub)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install PyInstaller and pre-generate Windows WPD MTP drivers
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip pyinstaller "comtypes>=1.4.10"
+          $mtpSha = "9d05c1e9495d1c7614f3af1b42eae28c66742fa8"
+          New-Item -ItemType Directory -Path "_wpd_mtp" -Force | Out-Null
+          git -C _wpd_mtp init -q
+          git -C _wpd_mtp remote add origin https://github.com/Heribert17/mtp.git
+          git -C _wpd_mtp fetch --depth 1 origin $mtpSha
+          git -C _wpd_mtp checkout --detach FETCH_HEAD
+          if ((git -C _wpd_mtp rev-parse HEAD).Trim() -ne $mtpSha) {
+            Write-Error "Heribert17/mtp SHA mismatch!"
+            exit 1
+          }
+          @'
+          import importlib, importlib.util, inspect, pathlib, py_compile, shutil, subprocess, sys, sysconfig
+
+          def find_wpd_spec():
+              importlib.invalidate_caches()
+              try:
+                  return importlib.util.find_spec("mtp.win_access")
+              except ModuleNotFoundError:
+                  return None
+
+          repo = pathlib.Path("_wpd_mtp").resolve()
+          if (repo / "pyproject.toml").exists() or (repo / "setup.py").exists():
+              subprocess.run([sys.executable, "-m", "pip", "install", "--no-deps", str(repo)], check=False)
+
+          if find_wpd_spec() is None:
+              matches = list(repo.rglob("win_access.py"))
+              assert matches, f"win_access.py not found in {list(repo.rglob('*.py'))}"
+              src_dir = matches[0].parent
+              dst_dir = pathlib.Path(sysconfig.get_paths()["purelib"]) / "mtp"
+              dst_dir.mkdir(parents=True, exist_ok=True)
+              for py_file in src_dir.glob("*.py"):
+                  if py_file.name in ("linux_access.py", "dialog.py"):
+                      continue
+                  shutil.copy2(py_file, dst_dir / py_file.name)
+              init_py = dst_dir / "__init__.py"
+              if not init_py.exists():
+                  init_py.write_text("", encoding="utf-8")
+
+          shutil.rmtree(repo, ignore_errors=True)
+          spec = find_wpd_spec()
+          assert spec and spec.origin, "mtp.win_access missing after install"
+          py_compile.compile(spec.origin, doraise=True)
+
+          # Pre-generate comtypes.gen wrappers for PortableDeviceApi.dll & PortableDeviceTypes.dll
+          # so PyInstaller freezes them directly inside Lazarus_v8_Windows.exe!
+          import comtypes
+          import comtypes.client
+          comtypes.CoInitialize()
+          try:
+              comtypes.client.GetModule("PortableDeviceApi.dll")
+              comtypes.client.GetModule("PortableDeviceTypes.dll")
+              import comtypes.gen
+              import comtypes.gen.PortableDeviceApiLib as _pda
+              import comtypes.gen.PortableDeviceTypesLib as _pdt
+              gen_files = sorted(p.name for p in pathlib.Path(comtypes.gen.__path__[0]).glob("*.py"))
+              print("Pre-generated comtypes.gen:", gen_files)
+              assert any("PortableDeviceApiLib" in f for f in gen_files), "PortableDeviceApiLib missing in comtypes.gen"
+              assert any("PortableDeviceTypesLib" in f for f in gen_files), "PortableDeviceTypesLib missing in comtypes.gen"
+
+              import mtp.win_access as wa
+              assert callable(getattr(wa, "get_portable_devices", None)), "get_portable_devices missing"
+              devs = wa.get_portable_devices()
+              print("WPD import OK:", spec.origin, "| devices:", len(devs or []))
+          finally:
+              comtypes.CoUninitialize()
+          '@ | python -
+      - name: Build Lazarus v8 Windows Executable
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --onefile --windowed `
+            --paths . `
+            --collect-submodules lazarus `
+            --collect-all comtypes `
+            --collect-submodules comtypes.gen `
+            --hidden-import comtypes.stream `
+            --hidden-import comtypes.gen `
+            --hidden-import comtypes.gen.PortableDeviceApiLib `
+            --hidden-import comtypes.gen.PortableDeviceTypesLib `
+            --hidden-import mtp `
+            --hidden-import mtp.win_access `
+            --name "Lazarus_v8_Windows" `
+            desktop/vernifile_v5.py
+      - name: Smoke-test native WPD inside frozen Lazarus_v8_Windows.exe
+        shell: pwsh
+        run: |
+          $outFile = Join-Path (Get-Location) "wpd_check.txt"
+          if (Test-Path $outFile) { Remove-Item $outFile -Force }
+          $proc = Start-Process -FilePath "dist\Lazarus_v8_Windows.exe" -ArgumentList "--check-wpd", $outFile -Wait -PassThru
+          if (Test-Path $outFile) {
+            Get-Content $outFile
+          } else {
+            Write-Error "wpd_check.txt was not produced by Lazarus_v8_Windows.exe"
+            exit 1
+          }
+          if ($proc.ExitCode -ne 0) {
+            Write-Error "Bundled WPD check failed with exit code $($proc.ExitCode)"
+            exit 1
+          }
+          # Also smoke-test the isolated --wpd-worker subprocess entrypoint inside the frozen .exe
+          $wpdStage = Join-Path (Get-Location) "_ci_wpd_smoke"
+          New-Item -ItemType Directory -Path $wpdStage -Force | Out-Null
+          $wpdEv = Join-Path $wpdStage "events.jsonl"
+          $wpdCfg = Join-Path $wpdStage "cfg.json"
+          @{
+            targetPath = ""
+            targetName = "CI_SMOKE"
+            stageRoot = $wpdStage
+            stopFile = (Join-Path $wpdStage "stop.flag")
+            pauseFile = (Join-Path $wpdStage "pause.flag")
+            eventsFile = $wpdEv
+            allowedExts = @(".jpg")
+            skipItems = @()
+            doneDirs = @()
+            existingNS = @()
+            maxFilesPerSession = 80
+            maxSessionSec = 300
+            zones = @{ messengers = $true; camera = $true; media = $true; other_android = $true }
+          } | ConvertTo-Json | Set-Content -Path $wpdCfg -Encoding UTF8
+          $wproc = Start-Process -FilePath "dist\Lazarus_v8_Windows.exe" -ArgumentList "--wpd-worker", $wpdCfg -Wait -PassThru
+          if (Test-Path $wpdEv) {
+            $evTxt = Get-Content $wpdEv -Raw
+            Write-Host $evTxt
+            if ($evTxt -match "WPD_IMPORT_FAIL") {
+              Write-Error "--wpd-worker emitted WPD_IMPORT_FAIL!"
+              exit 1
+            }
+          } else {
+            Write-Error "--wpd-worker did not emit events.jsonl"
+            exit 1
+          }
+          if ($wproc.ExitCode -ne 0) {
+            Write-Error "--wpd-worker failed with exit code $($wproc.ExitCode)"
+            exit 1
+          }
+          Remove-Item -LiteralPath $wpdStage -Recurse -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Lazarus_v8_Windows
+          path: dist/Lazarus_v8_Windows.exe
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Tkinter and PyInstaller
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-tk
+          python3 -m pip install --upgrade pip pyinstaller
+      - name: Run Unit Tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Build Lazarus v8 Linux Binary
+        run: pyinstaller --noconfirm --onefile --windowed --paths . --collect-submodules lazarus --name "Lazarus_v8_Linux" desktop/vernifile_v5.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Lazarus_v8_Linux
+          path: dist/Lazarus_v8_Linux
+
+  build-macos:
+    if: ${{ github.event_name == 'push' || inputs.include_macos }}
+    runs-on: macos-latest
+    continue-on-error: true
+    outputs:
+      built: ${{ steps.mark_built.outputs.built }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install PyInstaller
+        run: python3 -m pip install --upgrade pip pyinstaller
+      - name: Build Lazarus v8 macOS App
+        run: |
+          pyinstaller --noconfirm --onefile --windowed --paths . --collect-submodules lazarus --name "Lazarus_v8_macOS" desktop/vernifile_v5.py
+          cd dist && zip -r Lazarus_v8_macOS.zip Lazarus_v8_macOS.app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Lazarus_v8_macOS
+          path: dist/Lazarus_v8_macOS.zip
+      - id: mark_built
+        run: echo "built=true" >> "$GITHUB_OUTPUT"
+
+  publish-windows-linux:
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Lazarus_v8_Windows
+          path: release-artifacts
+      - uses: actions/download-artifact@v4
+        with:
+          name: Lazarus_v8_Linux
+          path: release-artifacts
+      - name: Publish Windows & Linux to GitHub Release immediately
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
+          name: Лазарь ${{ inputs.release_tag || github.ref_name }}
+          make_latest: true
+          files: |
+            release-artifacts/Lazarus_v8_Windows.exe
+            release-artifacts/Lazarus_v8_Linux
+
+  publish-macos:
+    needs: [publish-windows-linux, build-macos]
+    if: ${{ needs.build-macos.outputs.built == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Lazarus_v8_macOS
+          path: release-artifacts
+      - name: Attach macOS build to the same GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
+          name: Лазарь ${{ inputs.release_tag || github.ref_name }}
+          files: |
+            release-artifacts/Lazarus_v8_macOS.zip

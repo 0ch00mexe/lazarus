@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.spec
+build/
+dist/
+.pytest_cache/
+.venv/
+venv/
+.DS_Store
+*.log
+.lazarus_v5_checkpoint.json
+.lazarus_v5_checkpoint.json.tmp
