@@ -2,7 +2,7 @@
 
 import re
 
-VERSION = "8.1.0"
+VERSION = "8.1.1"
 OFFLINE_ONLY = True
 
 SECTOR_SIZE = 512
@@ -69,6 +69,12 @@ HARD_SKIP_DIRS = frozenset({
     "no_backup", "shared_prefs", "databases", "database", "tombstones",
     "lost+found", "alarms", "notifications", "ringtones", "podcasts",
     ".git", "node_modules", "__pycache__",
+    # Heavy app UI/ad/reaction caches that have hundreds of junk subfolders & stall MTP
+    "fresco_cache", "fresco_custom_cache", "image_manager_disk_cache",
+    "glide_cache", "exoplayer", "msg_reaction_assets", "stickers", "sticker",
+    "emoji", "lottie", "monitor", "acache", "tt_ad", "pangle", "ad_cache",
+    "splash_ad", "effect", "effects", "ar_effect", "avatar_cache",
+    "web_cache", "http_cache", "disk_cache", "volley", "okhttp",
 })
 
 SKIP_FILE_NAMES = frozenset({

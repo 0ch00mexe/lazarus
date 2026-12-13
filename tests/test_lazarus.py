@@ -312,6 +312,35 @@ class TestEndToEndEngines(unittest.TestCase):
             self.assertEqual(got, 0)
             self.assertEqual(app.found_count, 0)
 
+    def test_phone_checkpoint_case_insensitive_cyrillic_and_skip_fresco(self):
+        with tempfile.TemporaryDirectory() as td:
+            phone = os.path.join(td, "mock_huawei")
+            out_dir = os.path.join(td, "out")
+            os.makedirs(os.path.join(phone, "Внутренняя память", "DCIM", "Camera"), exist_ok=True)
+            os.makedirs(os.path.join(phone, "Внутренняя память", "Android", "data", "com.zhiliaoapp.musically", "cache", "fresco_cache", "01"), exist_ok=True)
+            os.makedirs(out_dir, exist_ok=True)
+
+            jpg_cam = _make_valid_jpeg(width=140, height=100)
+            jpg_fresco = _make_valid_jpeg(width=110, height=80)
+            with open(os.path.join(phone, "Внутренняя память", "DCIM", "Camera", "IMG_SKIP.JPG"), "wb") as f:
+                f.write(jpg_cam)
+            with open(os.path.join(phone, "Внутренняя память", "Android", "data", "com.zhiliaoapp.musically", "cache", "fresco_cache", "01", "junk.jpg"), "wb") as f:
+                f.write(jpg_fresco)
+
+            # Pre-block with mixed-case Cyrillic path — must match case-insensitively on resume!
+            resume_cp = {
+                "kind": "phone_mtp",
+                "device": phone,
+                "blocked_items": ["Внутренняя память/DCIM/Camera/IMG_SKIP.JPG"],
+                "done_files": [],
+                "done_dirs": [],
+            }
+            app = _FakeApp(out_dir)
+            src = {"kind": "phone", "device": phone, "mount": phone}
+            run_phone_worker(app, src, out_dir, {"Фото"}, resume_cp=resume_cp)
+            # Both IMG_SKIP.JPG (blocked case-insensitively) AND fresco_cache/junk.jpg (HARD_SKIP_DIRS) must be skipped!
+            self.assertEqual(app.found_count, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

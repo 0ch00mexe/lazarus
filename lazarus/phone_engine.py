@@ -282,14 +282,22 @@ def process_phone_file(
       - Watched `gio copy` with instant wake + stall watchdog + NO double-hang fallback
     """
     # Never follow symlinks when scanning untrusted drives or running elevated
-    try:
-        if os.path.islink(fpath):
-            return 0
-    except OSError:
-        pass
+    # IMPORTANT: NEVER call os.path.islink() / os.stat() on Linux GVFS MTP mounts
+    # because FUSE lstat() blocks indefinitely in kernel `fuse_chan_send` when MTP wedges!
+    is_gvfs_src = bool(gio_ctx is not None and gio_ctx.get("bin") and "/gvfs/" in fpath.lower())
+    if not is_gvfs_src:
+        try:
+            if os.path.islink(fpath):
+                return 0
+        except OSError:
+            pass
 
     fsize = pre_size
     if fsize is None:
+        if is_gvfs_src:
+            if io_state is not None:
+                io_state["err"] = True
+            return 0
         try:
             st = os.stat(fpath)
             fsize = st.st_size
@@ -318,77 +326,67 @@ def process_phone_file(
         # Known non-media extension (.json, .db, .xml, .so, etc.) -> skip without reading!
         return 0
 
-    # Fast GVFS `gio copy` path for known wanted files >= 1 MB (15-35 MB/s over D-Bus)
+    # Pure D-Bus `gio copy` path for ALL files on Linux GVFS MTP (NEVER touch FUSE open()!)
+    # Eliminates kernel `fuse_chan_send` permanent worker hangs on Huawei/Android MTP.
     if (
         (not move_file)
-        and gio_ctx is not None
+        and is_gvfs_src
         and gio_ctx.get("enabled")
-        and gio_ctx.get("bin")
-        and bool(cat)
-        and cat in want_cats
-        and fsize >= 1024 * 1024
     ):
+        # For extensionless cache files on GVFS, skip huge unknown blobs > 30 MB
+        if (not ext) and fsize > 30 * 1024 * 1024:
+            return 0
         if not app.check_dest_free_space(out_dir, fsize):
             app.stop_flag.set()
             return 0
         gio_ctx["seq"] = gio_ctx.get("seq", 0) + 1
-        tmp_dest = os.path.join(out_dir, f"._lazarus_tmp_{os.getpid()}_{gio_ctx['seq']}{ext}")
+        tmp_ext = ext if ext else ".tmp"
+        tmp_dest = os.path.join(out_dir, f"._lazarus_tmp_{os.getpid()}_{gio_ctx['seq']}{tmp_ext}")
         ok, actual_sz, g_err = _copy_via_gio_watched(
             app, fpath, tmp_dest, fname, fsize, gio_ctx, progress_cb=progress_cb
         )
         if ok:
             gio_ctx["ok"] = gio_ctx.get("ok", 0) + 1
             gio_ctx["consec_fail"] = 0
-            try:
-                with open(tmp_dest, "rb") as lf:
-                    sample = lf.read(65536)
-                fp = compute_file_fingerprint(sample, actual_sz)
-                if fp in seen:
-                    try:
-                        os.remove(tmp_dest)
-                    except OSError:
-                        pass
-                    return actual_sz
-                date_sub = date_sub_from_memory(sample, ext, pre_mtime=pre_mtime)
-                top_folder, sub_folder, metric_bucket = classify_smart(
-                    cat,
-                    orig_name=fname,
-                    ext=ext.lstrip("."),
-                    rel_path=rel_path,
-                    head=sample,
-                    date_sub=date_sub,
-                    is_thumb=False,
-                )
-                clean_name = strip_trashed_prefix(fname)
-                dest = app.make_sorted_path(out_dir, top_folder, sub_folder, ext.lstrip("."), clean_name)
-                os.replace(tmp_dest, dest)
-                seen.add(fp)
-                if pre_mtime is not None:
-                    try:
-                        os.utime(dest, (pre_mtime, pre_mtime))
-                    except OSError:
-                        pass
-                app.record_found(out_dir, dest, ext.lstrip(".").upper(), actual_sz, metric_bucket)
-                return actual_sz
-            except OSError:
-                try:
-                    if os.path.exists(tmp_dest):
-                        os.remove(tmp_dest)
-                except OSError:
-                    pass
-                return 0
+            return process_phone_file(
+                app,
+                tmp_dest,
+                fname,
+                out_dir,
+                want_cats,
+                seen,
+                move_file=True,
+                rel_path=rel_path,
+                pre_size=actual_sz,
+                pre_mtime=pre_mtime,
+                gio_ctx=None,
+                progress_cb=None,
+                io_state=None,
+            )
         else:
             if g_err == "stopped":
                 return 0
             gio_ctx["consec_fail"] = gio_ctx.get("consec_fail", 0) + 1
-            if gio_ctx["consec_fail"] >= 5:
-                gio_ctx["enabled"] = False
-            # Mark I/O error & DO NOT fall through to a second hanging POSIX open()!
+            # Mark I/O error & NEVER fall through to blocking FUSE open()!
             if io_state is not None:
                 io_state["err"] = True
             return 0
 
-    # Direct POSIX / local / kio-fuse / small-file path
+    # If GVFS mount is disabled/broken, never fall through to blocking FUSE open()
+    if is_gvfs_src:
+        if io_state is not None:
+            io_state["err"] = True
+        return 0
+
+    def _cleanup_moved_tmp():
+        if move_file:
+            try:
+                if os.path.exists(fpath):
+                    os.remove(fpath)
+            except OSError:
+                pass
+
+    # Direct POSIX / local / kio-fuse / staged-tmp path
     tf = None
     try:
         tf = open(fpath, "rb")
@@ -409,6 +407,9 @@ def process_phone_file(
             elif magic.startswith(b"\x1a\x45\xdf\xa3"):
                 ext, cat = ".mkv", "Видео"
             if not cat or cat not in want_cats:
+                tf.close()
+                tf = None
+                _cleanup_moved_tmp()
                 return 0
             rest_head = tf.read(65536 - len(magic))
             sample = magic + rest_head
@@ -428,10 +429,24 @@ def process_phone_file(
     try:
         fp = compute_file_fingerprint(sample, fsize)
         if fp in seen:
+            if tf is not None:
+                try:
+                    tf.close()
+                except OSError:
+                    pass
+                tf = None
+            _cleanup_moved_tmp()
             return fsize
 
         if not app.check_dest_free_space(out_dir, fsize):
             app.stop_flag.set()
+            if tf is not None:
+                try:
+                    tf.close()
+                except OSError:
+                    pass
+                tf = None
+            _cleanup_moved_tmp()
             return 0
 
         date_sub = date_sub_from_memory(sample, ext, pre_mtime=pre_mtime, fpath=fpath)
@@ -455,6 +470,11 @@ def process_phone_file(
             except OSError:
                 shutil.move(fpath, dest)
             seen.add(fp)
+            if pre_mtime is not None:
+                try:
+                    os.utime(dest, (pre_mtime, pre_mtime))
+                except OSError:
+                    pass
             app.record_found(out_dir, dest, ext.lstrip(".").upper(), fsize, metric_bucket)
             return fsize
 
@@ -715,8 +735,19 @@ def run_phone_worker(app, src: dict, out_dir: str, want_cats: set, resume_cp=Non
                 )
                 app.post_progress(_calc_pct(), msg)
 
-            def _gentle_mount_gvfs_mtp() -> bool:
-                """Mount any unmounted mtp:// URI gently WITHOUT fighting the OS automounter."""
+            def _is_mount_present_nonblocking() -> bool:
+                """Check if MTP mountpoint still exists WITHOUT calling stat() on FUSE!"""
+                if is_gvfs_mtp:
+                    try:
+                        parent = os.path.dirname(phone_dir)
+                        base = os.path.basename(phone_dir)
+                        return bool(base and parent and base in os.listdir(parent))
+                    except OSError:
+                        return False
+                return os.path.exists(phone_dir)
+
+            def _gentle_mount_gvfs_mtp(reset_stale: bool = False) -> bool:
+                """Mount (or softly reset when wedged) Linux GVFS MTP URI via `gio mount`."""
                 if not (sys.platform.startswith("linux") and gio_bin):
                     return False
                 try:
@@ -731,6 +762,19 @@ def run_phone_worker(app, src: dict, out_dir: str, want_cats: set, resume_cp=Non
                     for uri in uris:
                         if app.stop_flag.is_set():
                             return False
+                        if reset_stale:
+                            try:
+                                subprocess.run(
+                                    [gio_bin, "mount", "-u", "-f", uri],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    timeout=4, env=clean_linux_env,
+                                )
+                            except Exception:
+                                pass
+                            for _ in range(5):
+                                if app.stop_flag.is_set():
+                                    return False
+                                time.sleep(0.25)
                         try:
                             subprocess.run(
                                 [gio_bin, "mount", uri],
@@ -744,39 +788,68 @@ def run_phone_worker(app, src: dict, out_dir: str, want_cats: set, resume_cp=Non
                     return False
 
             def _list_dir_once(cur_path: str, rel_for_filter: str, filter_files: bool = True, track_disconnect: bool = True):
-                """Ultra-fast directory listing:
-                1) On Linux GVFS MTP, uses single D-Bus `gio list -h -l` (10-50x faster than FUSE stat loop!)
-                2) Fallback to chunked `os.scandir` with live UI updates & pause/stop checks.
+                """Ultra-fast, hang-proof directory listing:
+                1) On Linux GVFS MTP, uses ONLY D-Bus `gio list -h -l` with stop-aware timeout
+                   (NEVER falls back to blocking FUSE `os.scandir()` -> zero `fuse_chan_send` hangs!).
+                2) For local / kio-fuse folders, uses `os.scandir` with live progress updates.
                 """
                 nonlocal consecutive_io_errors, disconnected
 
-                # FAST PATH: single D-Bus batch call via `gio list` on Linux GVFS MTP!
                 if is_gvfs_mtp and gio_bin and "/gvfs/" in cur_path.lower():
+                    proc = None
                     try:
-                        res = subprocess.run(
+                        proc = subprocess.Popen(
                             [
                                 gio_bin, "list", "-h", "-l",
                                 "-a", "standard::name,standard::type,standard::size,time::modified",
                                 "--", cur_path,
                             ],
-                            capture_output=True, text=True, encoding="utf-8", errors="replace",
-                            timeout=25, env=clean_linux_env,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            env=clean_linux_env,
                         )
-                        if res.returncode == 0:
+                        t0 = time.monotonic()
+                        out_chunks = []
+                        while True:
+                            if app.stop_flag.is_set():
+                                force_kill_process(proc)
+                                return [], [], InterruptedError("stopped")
+                            try:
+                                stdout_txt, _ = proc.communicate(timeout=0.35)
+                                out_chunks.append(stdout_txt or "")
+                                break
+                            except subprocess.TimeoutExpired:
+                                if (time.monotonic() - t0) >= 20.0:
+                                    force_kill_process(proc)
+                                    if track_disconnect:
+                                        consecutive_io_errors += 1
+                                        if consecutive_io_errors >= 3:
+                                            disconnected = True
+                                    return [], [], TimeoutError("gio list timeout")
+                        if proc.returncode == 0:
                             dirs_out, files_out = _parse_gio_list_output(
-                                res.stdout, cur_path, rel_for_filter, allowed_exts, filter_files
+                                "".join(out_chunks), cur_path, rel_for_filter, allowed_exts, filter_files
                             )
                             if track_disconnect:
                                 consecutive_io_errors = 0
                             return dirs_out, files_out, None
-                    except subprocess.TimeoutExpired:
+                        # NEVER fall through to FUSE os.scandir() when GVFS gio list fails!
                         if track_disconnect:
                             consecutive_io_errors += 1
-                            if consecutive_io_errors >= 3:
+                            if consecutive_io_errors >= 3 or not _is_mount_present_nonblocking():
                                 disconnected = True
-                        return [], [], TimeoutError("gio list timeout")
-                    except OSError:
-                        pass
+                        return [], [], OSError(f"gio list failed rc={proc.returncode}")
+                    except OSError as exc:
+                        if proc is not None:
+                            force_kill_process(proc)
+                        if track_disconnect:
+                            consecutive_io_errors += 1
+                            if consecutive_io_errors >= 3 or not _is_mount_present_nonblocking():
+                                disconnected = True
+                        return [], [], exc
 
                 # Standard / fallback path: os.scandir with live progress every 40 entries
                 last_err = None
@@ -837,7 +910,7 @@ def run_phone_worker(app, src: dict, out_dir: str, want_cats: set, resume_cp=Non
                             time.sleep(0.4)
                 if track_disconnect and is_mtp_mount:
                     consecutive_io_errors += 1
-                    if consecutive_io_errors >= 3 or not os.path.exists(phone_dir):
+                    if consecutive_io_errors >= 3 or not _is_mount_present_nonblocking():
                         disconnected = True
                 return [], [], last_err
 
@@ -867,27 +940,34 @@ def run_phone_worker(app, src: dict, out_dir: str, want_cats: set, resume_cp=Non
                     return True, cd, cf, probed, None
                 return True, cd, cf, None, None
 
-            def _try_connect_phone(cur_dir: str, allow_mount: bool = False):
-                ok, d_list, f_list, pre_storages, err = _probe_live_dir(cur_dir)
-                if ok:
-                    return cur_dir, d_list, f_list, pre_storages, None
-                if not is_mtp_mount:
-                    return cur_dir, d_list, f_list, None, err
+            def _try_connect_phone(cur_dir: str, allow_mount: bool = False, reset_stale: bool = False):
+                if not reset_stale:
+                    ok, d_list, f_list, pre_storages, err = _probe_live_dir(cur_dir)
+                    if ok:
+                        return cur_dir, d_list, f_list, pre_storages, None
+                    if not is_mtp_mount:
+                        return cur_dir, d_list, f_list, None, err
+                else:
+                    err = TimeoutError("stale_mtp_reset")
 
-                checked = {cur_dir}
-                for cand in find_linux_mtp_phone_dirs(timeout=2.0):
-                    if app.stop_flag.is_set() or cand in checked:
-                        continue
-                    checked.add(cand)
-                    c_ok, cd, cf, c_st, ce = _probe_live_dir(cand)
-                    if c_ok:
-                        return cand, cd, cf, c_st, None
-                    if ce is not None:
-                        err = ce
+                checked = set() if reset_stale else {cur_dir}
+                if not reset_stale:
+                    for cand in find_linux_mtp_phone_dirs(timeout=2.0):
+                        if app.stop_flag.is_set() or cand in checked:
+                            continue
+                        checked.add(cand)
+                        c_ok, cd, cf, c_st, ce = _probe_live_dir(cand)
+                        if c_ok:
+                            return cand, cd, cf, c_st, None
+                        if ce is not None:
+                            err = ce
 
                 if allow_mount and gio_bin and not app.stop_flag.is_set():
-                    app.post_progress(max(2.0, _calc_pct()), "Подключение MTP телефона...")
-                    if _gentle_mount_gvfs_mtp():
+                    app.post_progress(
+                        max(2.0, _calc_pct()),
+                        "Сброс подвисшего MTP соединения..." if reset_stale else "Подключение MTP телефона...",
+                    )
+                    if _gentle_mount_gvfs_mtp(reset_stale=reset_stale):
                         time.sleep(0.8)
                         for cand in find_linux_mtp_phone_dirs(timeout=2.0):
                             if app.stop_flag.is_set():
@@ -897,10 +977,114 @@ def run_phone_worker(app, src: dict, out_dir: str, want_cats: set, resume_cp=Non
                                 return cand, cd, cf, c_st, None
                 return cur_dir, [], [], None, err
 
+            def _run_gio_batch_copy(batch_items: list, rel_path: str) -> tuple:
+                """Copy up to 16 small/medium files in ONE `gio copy` D-Bus call with stall watchdog.
+                Returns (copied_count, failed_items).
+                """
+                gio_ctx["seq"] = gio_ctx.get("seq", 0) + 1
+                batch_dir = os.path.join(out_dir, f"._lazarus_batch_{os.getpid()}_{gio_ctx['seq']}")
+                os.makedirs(batch_dir, exist_ok=True)
+                total_batch_bytes = sum((it[2] or 0) for it in batch_items)
+                proc = None
+                t0 = time.monotonic()
+                last_cb = t0
+                last_grow_ts = t0
+                last_bytes = 0
+                is_paused_child = False
+                failed = []
+                copied_cnt = 0
+
+                def _kill_proc():
+                    nonlocal is_paused_child
+                    if proc is not None:
+                        if is_paused_child and hasattr(signal, "SIGCONT"):
+                            try:
+                                proc.send_signal(signal.SIGCONT)
+                            except Exception:
+                                pass
+                            is_paused_child = False
+                        force_kill_process(proc)
+
+                try:
+                    cmd = [gio_ctx["bin"], "copy", "--", *[it[1] for it in batch_items], batch_dir]
+                    proc = subprocess.Popen(
+                        cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=gio_ctx.get("env")
+                    )
+                    while True:
+                        if app.stop_flag.is_set():
+                            _kill_proc()
+                            return 0, []
+                        if app.pause_event.is_set():
+                            if not is_paused_child and hasattr(signal, "SIGSTOP"):
+                                try:
+                                    proc.send_signal(signal.SIGSTOP)
+                                    is_paused_child = True
+                                except Exception:
+                                    pass
+                            while app.pause_event.is_set() and not app.stop_flag.is_set():
+                                time.sleep(0.2)
+                            if app.stop_flag.is_set():
+                                _kill_proc()
+                                return 0, []
+                            if is_paused_child and hasattr(signal, "SIGCONT"):
+                                try:
+                                    proc.send_signal(signal.SIGCONT)
+                                    is_paused_child = False
+                                except Exception:
+                                    pass
+                            last_grow_ts = time.monotonic()
+
+                        try:
+                            proc.wait(timeout=0.25)
+                            break
+                        except subprocess.TimeoutExpired:
+                            now_t = time.monotonic()
+                            cur_b = _stage_total_bytes_fast(batch_dir)
+                            if cur_b > last_bytes:
+                                last_bytes = cur_b
+                                last_grow_ts = now_t
+                            if (now_t - last_grow_ts) >= (22.0 if last_bytes == 0 else 35.0):
+                                _kill_proc()
+                                break
+                            if (now_t - last_cb) >= 0.30 and total_batch_bytes > 0:
+                                last_cb = now_t
+                                _post_file_progress(
+                                    f"Пакет ({len(batch_items)} шт.)",
+                                    cur_b,
+                                    total_batch_bytes,
+                                    cur_b / max(0.05, now_t - t0),
+                                )
+
+                    for item in batch_items:
+                        fn, fpath, sz_est, mt_est, is_spec = item
+                        staged = os.path.join(batch_dir, fn)
+                        if os.path.isfile(staged) and os.path.getsize(staged) >= 2048:
+                            actual_sz = os.path.getsize(staged)
+                            got = process_phone_file(
+                                app, staged, fn, out_dir, want_cats, seen,
+                                move_file=True, rel_path=rel_path,
+                                pre_size=actual_sz, pre_mtime=mt_est, gio_ctx=None,
+                            )
+                            rel_low = rel_path.lower()
+                            item_key_low = f"{rel_low}/{fn.lower()}" if rel_low else fn.lower()
+                            done_files.add(item_key_low)
+                            if got > 0:
+                                existing_ns.add((strip_trashed_prefix(fn.lower()), got))
+                            copied_cnt += 1
+                            nonlocal scanned
+                            scanned += got
+                        else:
+                            failed.append(item)
+                finally:
+                    _kill_proc()
+                    shutil.rmtree(batch_dir, ignore_errors=True)
+                return copied_cnt, failed
+
             def _handle_files(file_items: list, rel_path: str) -> bool:
                 nonlocal scanned, files_checked, consecutive_io_errors, disconnected, cur_dir_frac
                 if not file_items:
                     return True
+                rel_low = rel_path.lower()
                 ordered_items = sorted(
                     file_items,
                     key=lambda item: (
@@ -911,22 +1095,16 @@ def run_phone_worker(app, src: dict, out_dir: str, want_cats: set, resume_cp=Non
                 total_in_dir = len(ordered_items)
                 io_state = {"err": False}
                 all_ok = True
-                for f_idx, (fn, fpath, sz_est, mt_est, is_spec) in enumerate(ordered_items):
-                    if app.stop_flag.is_set() or disconnected:
-                        return False
-                    while app.pause_event.is_set() and not app.stop_flag.is_set():
-                        time.sleep(0.2)
-                    if app.stop_flag.is_set() or disconnected:
-                        return False
 
-                    cur_dir_frac = f_idx / float(total_in_dir)
-                    files_checked += 1
+                # Pre-filter already-done / blocked / existing files (case-insensitive!)
+                pending = []
+                for f_idx, item in enumerate(ordered_items):
+                    fn, fpath, sz_est, mt_est, is_spec = item
                     low_fn = fn.lower()
-                    item_key_low = f"{rel_path}/{low_fn}" if rel_path else low_fn
+                    item_key_low = f"{rel_low}/{low_fn}" if rel_low else low_fn
                     if item_key_low in done_files or item_key_low in blocked_items:
-                        _post_live(rel_path or fn)
+                        files_checked += 1
                         continue
-
                     is_thumb_container = "thumbdata" in low_fn
                     clean_low = strip_trashed_prefix(low_fn)
                     if sz_est is not None and sz_est > 0 and not is_thumb_container:
@@ -938,43 +1116,111 @@ def run_phone_worker(app, src: dict, out_dir: str, want_cats: set, resume_cp=Non
                             )
                         if already_saved:
                             done_files.add(item_key_low)
-                            _post_live(rel_path or fn)
+                            files_checked += 1
+                            continue
+                    pending.append((f_idx, item))
+
+                # Fast batch `gio copy` on Linux GVFS MTP for small/medium known files (< 4 MB)
+                idx_p = 0
+                while idx_p < len(pending):
+                    if app.stop_flag.is_set() or disconnected:
+                        return False
+                    while app.pause_event.is_set() and not app.stop_flag.is_set():
+                        time.sleep(0.2)
+                    if app.stop_flag.is_set() or disconnected:
+                        return False
+
+                    f_idx, item = pending[idx_p]
+                    cur_dir_frac = f_idx / float(total_in_dir)
+
+                    # Build a batch of up to 16 small/medium known-extension files on GVFS MTP
+                    if (
+                        gio_ctx is not None
+                        and gio_ctx.get("enabled")
+                        and not item[4]
+                        and (item[2] is not None and 4096 <= item[2] < 4 * 1024 * 1024)
+                        and bool(os.path.splitext(item[0].lower())[1])
+                    ):
+                        batch = []
+                        batch_bytes = 0
+                        batch_names = set()
+                        while idx_p < len(pending) and len(batch) < 16 and batch_bytes < 16 * 1024 * 1024:
+                            _, cand = pending[idx_p]
+                            c_sz = cand[2]
+                            if (
+                                cand[4]
+                                or c_sz is None
+                                or not (4096 <= c_sz < 4 * 1024 * 1024)
+                                or not os.path.splitext(cand[0].lower())[1]
+                                or cand[0] in batch_names
+                            ):
+                                break
+                            batch.append(cand)
+                            batch_names.add(cand[0])
+                            batch_bytes += c_sz
+                            idx_p += 1
+
+                        if len(batch) >= 2:
+                            files_checked += len(batch)
+                            _post_live(rel_path or batch[0][0])
+                            ok_cnt, failed_items = _run_gio_batch_copy(batch, rel_path)
+                            if ok_cnt > 0:
+                                consecutive_io_errors = 0
+                                cp_writer.maybe_save(_build_phone_cp)
+                                _post_live(rel_path or batch[-1][0])
+                            if not failed_items:
+                                continue
+                            # Fall back to single-file handling ONLY for the failed item(s)
+                            retry_queue = failed_items
+                        else:
+                            retry_queue = batch
+                    else:
+                        idx_p += 1
+                        retry_queue = [item]
+
+                    for fn, fpath, sz_est, mt_est, is_spec in retry_queue:
+                        if app.stop_flag.is_set() or disconnected:
+                            return False
+                        files_checked += 1
+                        low_fn = fn.lower()
+                        item_key_low = f"{rel_low}/{low_fn}" if rel_low else low_fn
+                        is_thumb_container = "thumbdata" in low_fn
+                        clean_low = strip_trashed_prefix(low_fn)
+
+                        _post_live(rel_path or fn)
+                        io_state["err"] = False
+                        got = process_phone_file(
+                            app,
+                            fpath,
+                            fn,
+                            out_dir,
+                            want_cats,
+                            seen,
+                            move_file=False,
+                            rel_path=rel_path,
+                            pre_size=sz_est,
+                            pre_mtime=mt_est,
+                            gio_ctx=gio_ctx,
+                            progress_cb=_post_file_progress,
+                            io_state=io_state,
+                        )
+                        if io_state["err"]:
+                            blocked_items.add(item_key_low)
+                            cp_writer.maybe_save(_build_phone_cp)
+                            consecutive_io_errors += 1
+                            if is_mtp_mount and (consecutive_io_errors >= 4 or not _is_mount_present_nonblocking()):
+                                disconnected = True
+                                return False
+                            all_ok = False
                             continue
 
-                    _post_live(rel_path or fn)
-                    io_state["err"] = False
-                    got = process_phone_file(
-                        app,
-                        fpath,
-                        fn,
-                        out_dir,
-                        want_cats,
-                        seen,
-                        move_file=False,
-                        rel_path=rel_path,
-                        pre_size=sz_est,
-                        pre_mtime=mt_est,
-                        gio_ctx=gio_ctx,
-                        progress_cb=_post_file_progress,
-                        io_state=io_state,
-                    )
-                    if io_state["err"]:
-                        blocked_items.add(item_key_low)
+                        consecutive_io_errors = 0
+                        scanned += got
+                        done_files.add(item_key_low)
+                        if got > 0 and not is_thumb_container:
+                            existing_ns.add((clean_low, got))
                         cp_writer.maybe_save(_build_phone_cp)
-                        consecutive_io_errors += 1
-                        if is_mtp_mount and (consecutive_io_errors >= 4 or not os.path.exists(phone_dir)):
-                            disconnected = True
-                            return False
-                        all_ok = False
-                        continue
-
-                    consecutive_io_errors = 0
-                    scanned += got
-                    done_files.add(item_key_low)
-                    if got > 0 and not is_thumb_container:
-                        existing_ns.add((clean_low, got))
-                    cp_writer.maybe_save(_build_phone_cp)
-                    _post_live(rel_path or fn)
+                        _post_live(rel_path or fn)
 
                 cur_dir_frac = 0.0
                 return all_ok
@@ -1077,7 +1323,7 @@ def run_phone_worker(app, src: dict, out_dir: str, want_cats: set, resume_cp=Non
                         )
                         break
                     active_zone_order = [
-                        z for z in ("messengers", "camera", "media", "other_android") if zones.get(z)
+                        z for z in ("camera", "media", "messengers", "other_android") if zones.get(z)
                     ]
                     zone_count = max(1, len(active_zone_order))
                     total_stages = max(1, len(non_empty_roots) * zone_count)
@@ -1190,26 +1436,24 @@ def run_phone_worker(app, src: dict, out_dir: str, want_cats: set, resume_cp=Non
                         break
                     app.post_progress(
                         _calc_pct(),
-                        f"Кабель отошёл ({reconnect_attempts}/{max_reconnect_attempts}) — жду телефон («Передача файлов»)...",
+                        f"MTP подвис/отошёл ({reconnect_attempts}/{max_reconnect_attempts}) — сброс соединения (или передёрните кабель)...",
                     )
                     reconnected = False
                     wait_start = time.monotonic()
-                    last_mount_try = wait_start
+                    last_mount_try = wait_start - 15.0
+                    did_initial_reset = False
                     backoff = 2.0
                     while not app.stop_flag.is_set() and (time.monotonic() - wait_start) < 300.0:
-                        steps = int(backoff / 0.25)
-                        for _ in range(steps):
-                            if app.stop_flag.is_set():
-                                break
-                            time.sleep(0.25)
-                        if app.stop_flag.is_set():
-                            break
                         now_w = time.monotonic()
-                        # Gentle mount at most once every 15s (never spam `gio mount -u`!)
-                        do_mount = (now_w - last_mount_try) >= 15.0
+                        do_reset = not did_initial_reset
+                        do_mount = do_reset or ((now_w - last_mount_try) >= 15.0)
                         if do_mount:
                             last_mount_try = now_w
-                        new_dir, nd, nf, _, nerr = _try_connect_phone(phone_dir, allow_mount=do_mount)
+                        if do_reset:
+                            did_initial_reset = True
+                        new_dir, nd, nf, _, nerr = _try_connect_phone(
+                            phone_dir, allow_mount=do_mount, reset_stale=do_reset
+                        )
                         if nerr is None and (nd or nf):
                             phone_dir = new_dir
                             if gio_ctx is not None:
@@ -1218,6 +1462,11 @@ def run_phone_worker(app, src: dict, out_dir: str, want_cats: set, resume_cp=Non
                             app.post_progress(_calc_pct(), "Телефон снова подключён — продолжаю с места остановки...")
                             reconnected = True
                             break
+                        steps = int(backoff / 0.25)
+                        for _ in range(steps):
+                            if app.stop_flag.is_set():
+                                break
+                            time.sleep(0.25)
                         backoff = min(6.0, backoff + 1.0)
                     if reconnected:
                         continue
@@ -1235,11 +1484,15 @@ def run_phone_worker(app, src: dict, out_dir: str, want_cats: set, resume_cp=Non
             cp_writer.maybe_save(_build_phone_cp, force=True)
         # Clean up any leftover temp files
         try:
-            prefixes = (f"._lazarus_tmp_{os.getpid()}_", f"._lazarus_thumb_{os.getpid()}_")
+            prefixes = (f"._lazarus_tmp_{os.getpid()}_", f"._lazarus_thumb_{os.getpid()}_", f"._lazarus_batch_{os.getpid()}_")
             for fn_tmp in os.listdir(out_dir):
                 if fn_tmp.startswith(prefixes):
+                    p_tmp = os.path.join(out_dir, fn_tmp)
                     try:
-                        os.remove(os.path.join(out_dir, fn_tmp))
+                        if os.path.isdir(p_tmp):
+                            shutil.rmtree(p_tmp, ignore_errors=True)
+                        else:
+                            os.remove(p_tmp)
                     except OSError:
                         pass
         except OSError:
