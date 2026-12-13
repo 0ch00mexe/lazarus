@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 260" width="1200" height="260" role="img" aria-label="Лазарь — 100% оффлайн-восстановление данных">
+  <defs>
+    <pattern id="dots-dark" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r="0.9" fill="#FFFFFF" fill-opacity="0.06"/>
+    </pattern>
+  </defs>
+
+  <!-- Matte dark surface -->
+  <rect x="0.5" y="0.5" width="1199" height="259" rx="12" fill="#131416" stroke="#2B2E33" stroke-width="1"/>
+  <rect x="1" y="1" width="1198" height="258" rx="11" fill="url(#dots-dark)"/>
+
+  <!-- Top terminal status bar (44px) -->
+  <line x1="0.5" y1="44" x2="1199.5" y2="44" stroke="#222428" stroke-width="1"/>
+  <g font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Monaco, Consolas, monospace" font-size="12" fill="#686C74">
+    <circle cx="28" cy="22" r="3.5" fill="#F2F2F4" fill-opacity="0.78"/>
+    <circle cx="43" cy="22" r="3.5" fill="#FFFFFF" fill-opacity="0.22"/>
+    <circle cx="58" cy="22" r="3.5" fill="#FFFFFF" fill-opacity="0.12"/>
+    <text x="82" y="26" letter-spacing="1.2">~/lazarus</text>
+    <text x="1156" y="26" text-anchor="end" letter-spacing="1.6">LOCAL-FIRST  /  OFFLINE  /  READ-ONLY</text>
+  </g>
+
+  <!-- Architectural Lazarus sector-recovery emblem on the right -->
+  <g transform="translate(968, 76)" fill="none">
+    <rect x="0" y="0" width="144" height="144" rx="10" fill="#181A1D" stroke="#2B2E33" stroke-width="1"/>
+    <g stroke="#FFFFFF" stroke-opacity="0.07" stroke-width="1">
+      <line x1="36" y1="12" x2="36" y2="132"/>
+      <line x1="72" y1="12" x2="72" y2="132"/>
+      <line x1="108" y1="12" x2="108" y2="132"/>
+      <line x1="12" y1="36" x2="132" y2="36"/>
+      <line x1="12" y1="72" x2="132" y2="72"/>
+      <line x1="12" y1="108" x2="132" y2="108"/>
+    </g>
+    <!-- Geometric L + rising recovered block -->
+    <path d="M30 30H48V96H114V114H30V30Z" fill="#F2F2F4"/>
+    <rect x="64" y="58" width="22" height="22" rx="2" stroke="#686C74" stroke-width="1.2" stroke-dasharray="3 3"/>
+    <path d="M75 58V41H92" stroke="#A1A5AE" stroke-width="1.2"/>
+    <rect x="92" y="30" width="22" height="22" rx="2" fill="#F2F2F4"/>
+  </g>
+
+  <!-- Main display title + cursor -->
+  <g font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Monaco, Consolas, monospace">
+    <text x="56" y="138" font-size="58" font-weight="700" letter-spacing="-1.5" fill="#F2F2F4">ЛАЗАРЬ<tspan dx="4" fill-opacity="0.85">_</tspan></text>
+    <text x="342" y="138" font-size="22" font-weight="400" letter-spacing="0.5" fill="#686C74">/ LAZARUS v8.2</text>
+
+    <!-- Command prompt tagline -->
+    <text x="58" y="182" font-size="16" fill="#A1A5AE">
+      <tspan fill="#F2F2F4">$</tspan> автономное восстановление фото, видео и файлов без интернета и облаков
+    </text>
+
+    <!-- Bottom technical metadata -->
+    <text x="58" y="224" font-size="11.5" letter-spacing="1.8" fill="#686C74">
+      0x00  ·  NTFS $MFT  ·  CARVE 64GB  ·  LINUX GVFS  ·  WINDOWS WPD  ·  WIN / MACOS / LINUX
+    </text>
+  </g>
+</svg>

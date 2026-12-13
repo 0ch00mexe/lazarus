@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lazarus-recovery"
-version = "8.1.4"
+version = "8.2.0"
 description = "100% offline local data recovery tool for disks, USB drives, SD cards, and Android/iPhone backups."
 readme = "README.md"
 license = { file = "LICENSE" }

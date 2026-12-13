@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none" role="img" aria-label="Lazarus Logo">
+  <!-- Matte graphite tile with crisp 1px outer border -->
+  <rect x="4" y="4" width="248" height="248" rx="32" fill="#131416" stroke="#2B2E33" stroke-width="2"/>
+
+  <!-- Subtle architectural recovery grid -->
+  <g stroke="#F2F2F4" stroke-opacity="0.08" stroke-width="1.5">
+    <line x1="64" y1="28" x2="64" y2="228"/>
+    <line x1="128" y1="28" x2="128" y2="228"/>
+    <line x1="192" y1="28" x2="192" y2="228"/>
+    <line x1="28" y1="64" x2="228" y2="64"/>
+    <line x1="28" y1="128" x2="228" y2="128"/>
+    <line x1="28" y1="192" x2="228" y2="192"/>
+  </g>
+
+  <!-- Inner technical frame -->
+  <rect x="36" y="36" width="184" height="184" rx="10" stroke="#2B2E33" stroke-width="1.5"/>
+
+  <!-- Geometric 'L' structure (recovered base blocks) -->
+  <path d="M68 68H96V160H188V188H68V68Z" fill="#F2F2F4"/>
+
+  <!-- Detached sector frame + rising recovered block (symbol of data resurrection) -->
+  <rect x="116" y="108" width="32" height="32" rx="3" stroke="#686C74" stroke-width="1.5" stroke-dasharray="4 4"/>
+  <path d="M132 108V84H156" stroke="#A1A5AE" stroke-width="1.5"/>
+  <rect x="156" y="68" width="32" height="32" rx="3" fill="#F2F2F4"/>
+
+  <!-- Corner alignment ticks -->
+  <g stroke="#454952" stroke-width="1.5">
+    <path d="M24 44V24H44"/>
+    <path d="M232 44V24H212"/>
+    <path d="M24 212V232H44"/>
+    <path d="M232 212V232H212"/>
+  </g>
+</svg>
