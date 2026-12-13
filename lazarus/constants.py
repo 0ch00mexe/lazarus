@@ -2,7 +2,7 @@
 
 import re
 
-VERSION = "8.1.2"
+VERSION = "8.1.3"
 OFFLINE_ONLY = True
 
 SECTOR_SIZE = 512
@@ -75,6 +75,9 @@ HARD_SKIP_DIRS = frozenset({
     "emoji", "lottie", "monitor", "acache", "tt_ad", "pangle", "ad_cache",
     "splash_ad", "effect", "effects", "ar_effect", "avatar_cache",
     "web_cache", "http_cache", "disk_cache", "volley", "okhttp",
+    # Heavy game engine asset folders (thousands of textures/bundles, zero user media)
+    "unitycache", "il2cpp", "dragon2017", "assetbundles", "shader_cache",
+    "paks", "unrealengine", "ue4game",
 })
 
 SKIP_FILE_NAMES = frozenset({

@@ -812,6 +812,7 @@ def run_phone_worker(app, src: dict, out_dir: str, want_cats: set, resume_cp=Non
                             env=clean_linux_env,
                         )
                         t0 = time.monotonic()
+                        last_list_ui = t0
                         out_chunks = []
                         while True:
                             if app.stop_flag.is_set():
@@ -822,7 +823,13 @@ def run_phone_worker(app, src: dict, out_dir: str, want_cats: set, resume_cp=Non
                                 out_chunks.append(stdout_txt or "")
                                 break
                             except subprocess.TimeoutExpired:
-                                if (time.monotonic() - t0) >= 20.0:
+                                now_l = time.monotonic()
+                                elapsed_l = now_l - t0
+                                if (now_l - last_list_ui) >= 1.5 and elapsed_l >= 2.0:
+                                    last_list_ui = now_l
+                                    lbl = rel_for_filter or os.path.basename(cur_path) or "Телефон"
+                                    _post_live(f"Чтение папки: {lbl} ({int(elapsed_l)} с)", force=True)
+                                if elapsed_l >= 60.0:
                                     force_kill_process(proc)
                                     if track_disconnect:
                                         consecutive_io_errors += 1
