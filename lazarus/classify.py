@@ -41,6 +41,14 @@ _JUNK_ANDROID_PKGS = (
     "com.huawei.appmarket", "com.huawei.systemmanager", "com.huawei.powergenie",
     "com.huawei.android.launcher", "com.android.systemui", "com.android.providers",
     "com.yandex.browser", "org.mozilla", "com.microsoft.emmx",
+    # Heavy mobile games with thousands of texture/UI asset folders
+    "com.mobilelegends", "com.moonton", "com.tencent.ig", "com.pubg",
+    "com.mihoyo", "com.hoyoverse", "com.supercell", "com.roblox",
+    "com.dts.freefire", "com.garena", "com.activision", "com.ea.",
+    "com.gameloft", "com.riotgames", "com.blizzard", "com.epicgames",
+    "com.netease", "com.axlebolt", "com.kiloo", "com.king.",
+    "com.miniclip", "com.innersloth", "com.playrix", "com.plarium",
+    "com.wargaming", "com.valvesoftware", "com.mojang", "com.rockstargames",
 )
 
 _CAMERA_EXIF_MARKERS = (

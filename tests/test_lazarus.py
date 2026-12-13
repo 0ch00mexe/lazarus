@@ -23,6 +23,7 @@ from lazarus.classify import (
     classify_smart,
     empty_counts,
     has_camera_exif,
+    is_junk_android_pkg,
     scan_existing_recovered,
 )
 from lazarus.devices import _parse_gio_mount_li_mtp
@@ -187,6 +188,10 @@ class TestCarversAndClassification(unittest.TestCase):
 
         top2, sub2, _ = classify_smart("Фото", ".trashed-1710000000-IMG_001.jpg", "jpg", "DCIM/Camera")
         self.assertEqual(sub2, "Корзина")
+
+        self.assertTrue(is_junk_android_pkg("com.mobilelegends.hwag"))
+        self.assertTrue(is_junk_android_pkg("com.miHoYo.GenshinImpact"))
+        self.assertFalse(is_junk_android_pkg("org.telegram.messenger"))
 
 
 class TestGioListAndCheckpointing(unittest.TestCase):
