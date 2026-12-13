@@ -237,6 +237,7 @@ jobs:
           tag_name: ${{ inputs.release_tag || github.ref_name }}
           name: Лазарь ${{ inputs.release_tag || github.ref_name }}
           make_latest: true
+          generate_release_notes: true
           files: |
             release-artifacts/Lazarus_v8_Windows.exe
             release-artifacts/Lazarus_v8_Linux
