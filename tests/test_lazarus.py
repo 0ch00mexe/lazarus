@@ -25,6 +25,7 @@ from lazarus.classify import (
     has_camera_exif,
     scan_existing_recovered,
 )
+from lazarus.devices import _parse_gio_mount_li_mtp
 from lazarus.disk_engine import run_disk_worker
 from lazarus.io_reader import SectorAlignedReader
 from lazarus.phone_engine import _parse_gio_list_output, process_phone_file, run_phone_worker
@@ -205,6 +206,19 @@ class TestGioListAndCheckpointing(unittest.TestCase):
         self.assertIn(".trashed-123-IMG_0002.jpg", names)
         self.assertNotIn("tiny.jpg", names)
         self.assertNotIn("notes.json", names)
+
+    def test_parse_gio_mount_li_unmounted_mtp_phone(self):
+        sample = (
+            "Volume(0): Demo Phone\n"
+            "  Type: GProxyVolume (GProxyVolumeMonitorMTP)\n"
+            "  activation_root=mtp://TESTPHONE_MODEL_0000000000000000/\n"
+            "  can_mount=1\n"
+        )
+        vols = _parse_gio_mount_li_mtp(sample)
+        self.assertEqual(len(vols), 1)
+        self.assertEqual(vols[0]["name"], "Demo Phone")
+        self.assertEqual(vols[0]["uri"], "mtp://TESTPHONE_MODEL_0000000000000000/")
+        self.assertEqual(vols[0]["gvfs_name"], "mtp:host=TESTPHONE_MODEL_0000000000000000")
 
     def test_checkpoint_compact_and_throttled(self):
         with tempfile.TemporaryDirectory() as td:

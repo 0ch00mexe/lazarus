@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Версия релиза (например v8.1.1) — сразу появится в разделе Releases'
+        description: 'Версия релиза (например v8.1.2) — сразу появится в разделе Releases'
         required: true
-        default: 'v8.1.1'
+        default: 'v8.1.2'
         type: string
       include_macos:
         description: 'Собрать также версию для macOS (часто долго ждёт свободный Mac-раннер GitHub)'
