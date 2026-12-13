@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compatibility launcher for Lazarus desktop application (v8.1.0).
+"""Compatibility launcher for Lazarus desktop application (v8.2.0).
 
 All logic lives in the modular `lazarus/` package.
 """

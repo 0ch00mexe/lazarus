@@ -1,4 +1,4 @@
-"""Responsive Tkinter GUI for Lazarus — coalesced UI updates, O(1) Treeview, zero main-thread lag."""
+"""Responsive Tkinter GUI for Lazarus — matte monochrome engineering minimalism."""
 
 from collections import deque
 import datetime
@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, font as tkfont, messagebox, ttk
 
 from ..checkpoint import clear_checkpoint, load_disk_checkpoint, load_phone_checkpoint
 from ..classify import empty_counts, top_folder_to_metric_bucket
@@ -36,25 +36,42 @@ MAX_TREE_ROWS = 5000
 MAX_RECOVERED_MEMORY = 25000
 
 
+def _pick_font(candidates: tuple, fallback: str) -> str:
+    try:
+        avail = {f.lower(): f for f in tkfont.families()}
+        for name in candidates:
+            if name.lower() in avail:
+                return avail[name.lower()]
+    except Exception:
+        pass
+    return fallback
+
+
 class LazarusApp:
-    """Offline data recovery desktop UI with thread-safe coalesced rendering."""
+    """Offline data recovery desktop UI with matte monochrome design & coalesced rendering."""
 
     def __init__(self, root: tk.Tk):
         self.root = root
         self._theme_mode = "dark"
         self._apply_theme_tokens("dark")
 
-        self.root.title(f"ЛАЗАРЬ v{VERSION} — Локальное восстановление данных")
-        self.root.geometry("1040x730")
+        self.root.title(f"Лазарь v{VERSION} — локальное восстановление данных")
+        self.root.geometry("1060x740")
         self.root.minsize(920, 620)
         self.root.configure(bg=self.BG_CANVAS)
 
         if sys.platform.startswith("win"):
-            self.mono_font = "Consolas"
+            self.mono_font = _pick_font(("JetBrains Mono", "IBM Plex Mono", "Cascadia Mono", "Consolas"), "Consolas")
+            self.sans_font = _pick_font(("Inter", "Onest", "Segoe UI"), "Segoe UI")
         elif sys.platform == "darwin":
-            self.mono_font = "Menlo"
+            self.mono_font = _pick_font(("JetBrains Mono", "IBM Plex Mono", "SF Mono", "Menlo"), "Menlo")
+            self.sans_font = _pick_font(("Inter", "Onest", "SF Pro Text", "Helvetica Neue"), "Helvetica Neue")
         else:
-            self.mono_font = "DejaVu Sans Mono"
+            self.mono_font = _pick_font(
+                ("JetBrains Mono", "IBM Plex Mono", "Fira Code", "DejaVu Sans Mono", "Liberation Mono"),
+                "DejaVu Sans Mono",
+            )
+            self.sans_font = _pick_font(("Inter", "Onest", "Noto Sans", "DejaVu Sans"), "DejaVu Sans")
 
         self._is_elevated = is_admin()
         self.sources = []
@@ -80,20 +97,20 @@ class LazarusApp:
         self.file_seq = 0
         self.counts = empty_counts()
 
-        # Cached dir creation + throttled disk space checks (saves thousands of syscalls)
+        # Cached dir creation + throttled disk space checks
         self._created_dirs = set()
         self._last_space_check_ts = 0.0
         self._last_free_bytes = 1024 ** 4
 
-        # Coalesced UI slots (zero queue flooding!)
+        # Coalesced UI slots (16 Hz pump — zero queue flooding)
         self._ui_slot_lock = threading.Lock()
-        self._pending_progress = None  # (pct, text)
+        self._pending_progress = None
         self._metrics_dirty = False
         self._pending_rows = deque()
         self._ui_actions = queue.Queue()
         self._open_btn_active = False
 
-        # Treeview state (O(1) row counting — eliminates O(N^2) tree.get_children()!)
+        # Treeview state (O(1) row counting)
         self._recovered_items = deque(maxlen=MAX_RECOVERED_MEMORY)
         self._iid_to_path = {}
         self._tree_row_count = 0
@@ -125,8 +142,8 @@ class LazarusApp:
         self.out_var = tk.StringVar(value=pick_safe_default_output_dir())
         self.status_var = tk.StringVar(value="Готов к восстановлению")
         self.pct_var = tk.StringVar(value="0%")
-        self.summary_var = tk.StringVar(value="Найдено: 0")
-        self.home_status_var = tk.StringVar(value="Поиск подключённых носителей...")
+        self.summary_var = tk.StringVar(value="НАЙДЕНО: 0")
+        self.home_status_var = tk.StringVar(value="поиск носителей...")
         self.ws_title_var = tk.StringVar(value="")
 
         self.opt_photos = tk.BooleanVar(value=True)
@@ -142,7 +159,7 @@ class LazarusApp:
         self.opt_zone_media = tk.BooleanVar(value=True)
         self.opt_zone_other_android = tk.BooleanVar(value=True)
 
-    # ---------- THREAD-SAFE WORKER -> UI BRIDGE (COALESCED, ZERO LAG) ----------
+    # ---------- THREAD-SAFE WORKER -> UI BRIDGE ----------
 
     def post_progress(self, pct: float, text: str):
         with self._ui_slot_lock:
@@ -194,9 +211,8 @@ class LazarusApp:
         return process_phone_file(self, *args, **kwargs)
 
     def _ui_tick(self):
-        """Coalesced 16 Hz UI frame pump — keeps Tkinter responsive at any file rate."""
+        """Coalesced 16 Hz UI frame pump — smooth rendering at any file rate."""
         try:
-            # 1. Apply latest progress snapshot (at most 1 update per 60ms!)
             prog = None
             dirty_metrics = False
             batch_rows = []
@@ -224,7 +240,6 @@ class LazarusApp:
                 for row in batch_rows:
                     self._add_row(*row)
 
-            # 2. Drain discrete UI actions (e.g., refresh complete, scan finished)
             for _ in range(16):
                 try:
                     fn, args, kwargs = self._ui_actions.get_nowait()
@@ -250,15 +265,25 @@ class LazarusApp:
         self.refresh_sources_async(silent=bool(fast))
 
     def _set_custom_icon(self):
+        """Draw crisp 32x32 matte monochrome Lazarus sector-recovery icon."""
         try:
             ico = tk.PhotoImage(width=32, height=32)
-            ico.put(self.BG_CANVAS, to=(0, 0, 32, 32))
-            ico.put(self.TEXT_PRIMARY, to=(0, 0, 32, 2))
-            ico.put(self.TEXT_PRIMARY, to=(0, 30, 32, 32))
-            ico.put(self.TEXT_PRIMARY, to=(0, 0, 2, 32))
-            ico.put(self.TEXT_PRIMARY, to=(30, 0, 32, 32))
-            ico.put(self.TEXT_PRIMARY, to=(9, 6, 14, 26))
-            ico.put(self.TEXT_PRIMARY, to=(9, 21, 24, 26))
+            bg = "#131416"
+            brd = "#2B2E33"
+            fg = "#F2F2F4"
+            muted = "#686C74"
+            ico.put(bg, to=(0, 0, 32, 32))
+            ico.put(brd, to=(0, 0, 32, 2))
+            ico.put(brd, to=(0, 30, 32, 32))
+            ico.put(brd, to=(0, 0, 2, 32))
+            ico.put(brd, to=(30, 0, 32, 32))
+            # Geometric L
+            ico.put(fg, to=(7, 7, 12, 25))
+            ico.put(fg, to=(7, 20, 25, 25))
+            # Detached sector outline + rising recovered block
+            ico.put(muted, to=(14, 13, 19, 18))
+            ico.put(bg, to=(15, 14, 18, 17))
+            ico.put(fg, to=(19, 7, 25, 13))
             self.root.iconphoto(True, ico)
             self._app_icon = ico
         except Exception:
@@ -266,7 +291,7 @@ class LazarusApp:
 
     def _toggle_theme(self):
         if self.is_scanning:
-            messagebox.showinfo("Лазарь", "Переключение темы доступно после паузы или остановки сканирования.")
+            messagebox.showinfo("Лазарь", "Переключение темы доступно после паузы или остановки.")
             return
         self._unbind_home_wheel()
         idx = THEME_ORDER.index(self._theme_mode) if self._theme_mode in THEME_ORDER else 0
@@ -279,7 +304,7 @@ class LazarusApp:
 
         self._apply_theme_tokens(next_mode)
         self.root.configure(bg=self.BG_CANVAS)
-        apply_win_dark_titlebar(self.root, dark=(next_mode in ("dark", "matrix")))
+        apply_win_dark_titlebar(self.root, dark=(next_mode == "dark"))
 
         if hasattr(self, "shell") and self.shell.winfo_exists():
             self.shell.destroy()
@@ -290,7 +315,6 @@ class LazarusApp:
         self._pb_last_fill = -1
         self._open_btn_active = False
 
-        self._set_custom_icon()
         self._build_ui()
         self._last_sources_sig = None
         self._render_device_cards()
@@ -301,25 +325,29 @@ class LazarusApp:
                 self._toggle_filters()
             if was_done_visible and was_done_text:
                 self.done_label.config(text=was_done_text)
-                self.done_banner.pack(fill=tk.X, pady=(0, 12), before=self.setup_card)
+                self.done_banner.pack(fill=tk.X, pady=(0, 14), before=self.setup_card)
             self._select_result_filter(self._active_filter_cat)
             self._refresh_metrics_label()
             self._draw_progress_bar(force=True)
 
     # ---------- WIDGET BUILDERS ----------
 
-    def _make_btn(self, parent, text, command, variant="secondary", padx=12, pady=6):
+    def _make_btn(self, parent, text, command, variant="secondary", padx=14, pady=7):
         if variant == "primary":
-            bg, fg, hbg, hfg, border = self.TEXT_PRIMARY, self.BG_CANVAS, self.BG_CANVAS, self.TEXT_PRIMARY, self.BORDER_STRONG
+            bg, fg, border = self.ACCENT_BG, self.ACCENT_FG, self.ACCENT_BG
+            hbg, hfg, hbrd = self.ACCENT_HOVER, self.ACCENT_FG, self.ACCENT_HOVER
             font = (self.mono_font, 9, "bold")
         elif variant == "danger":
-            bg, fg, hbg, hfg, border = self.RED_BG, self.RED_TEXT, self.RED_HOVER, "#FFFFFF", self.RED_BORDER
+            bg, fg, border = self.DANGER_BG, self.DANGER_FG, self.DANGER_BORDER
+            hbg, hfg, hbrd = self.DANGER_HOVER_BG, self.DANGER_HOVER_FG, self.DANGER_HOVER_BORDER
             font = (self.mono_font, 9, "bold")
-        elif variant == "strong":
-            bg, fg, hbg, hfg, border = self.BG_CANVAS, self.TEXT_PRIMARY, self.TEXT_PRIMARY, self.BG_CANVAS, self.BORDER_STRONG
-            font = (self.mono_font, 9, "bold")
+        elif variant == "ghost":
+            bg, fg, border = self.BG_SUBTLE, self.TEXT_SECONDARY, self.BORDER_DEFAULT
+            hbg, hfg, hbrd = self.BG_ELEVATED, self.TEXT_PRIMARY, self.BORDER_STRONG
+            font = (self.mono_font, 8, "bold")
         else:
-            bg, fg, hbg, hfg, border = self.BG_CANVAS, self.TEXT_SECONDARY, self.TEXT_PRIMARY, self.BG_CANVAS, self.BORDER
+            bg, fg, border = self.BG_SURFACE, self.TEXT_PRIMARY, self.BORDER_DEFAULT
+            hbg, hfg, hbrd = self.BG_ELEVATED, self.TEXT_PRIMARY, self.BORDER_STRONG
             font = (self.mono_font, 9)
 
         wrap = tk.Frame(parent, bg=border, padx=1, pady=1)
@@ -332,7 +360,7 @@ class LazarusApp:
         btn.pack(fill=tk.BOTH, expand=True)
         btn._wrap = wrap
         btn._cfg_normal = (bg, fg, border)
-        btn._cfg_hover = (hbg, hfg, self.BORDER_STRONG if variant != "danger" else self.RED_BORDER)
+        btn._cfg_hover = (hbg, hfg, hbrd)
         btn._cfg_disabled = (self.DISABLED_BG, self.DISABLED_FG, self.DISABLED_BORDER)
         btn._is_enabled = True
 
@@ -360,17 +388,17 @@ class LazarusApp:
             btn._wrap.config(bg=brd)
 
     def _make_toggle_chip(self, parent, text, var):
-        wrap = tk.Frame(parent, bg=self.BORDER, padx=1, pady=1)
-        lbl = tk.Label(wrap, text=text, font=(self.mono_font, 9), padx=9, pady=4, cursor="hand2")
+        wrap = tk.Frame(parent, bg=self.BORDER_DEFAULT, padx=1, pady=1)
+        lbl = tk.Label(wrap, text=text, font=(self.mono_font, 8), padx=10, pady=4, cursor="hand2")
         lbl.pack()
 
         def _sync(*_):
             if var.get():
                 wrap.config(bg=self.BORDER_STRONG)
-                lbl.config(bg=self.TEXT_PRIMARY, fg=self.BG_CANVAS, text=f"[x] {text}")
+                lbl.config(bg=self.ACCENT_BG, fg=self.ACCENT_FG, text=f"[x] {text}")
             else:
-                wrap.config(bg=self.BORDER)
-                lbl.config(bg=self.BG_CANVAS, fg=self.TEXT_MUTED, text=f"[ ] {text}")
+                wrap.config(bg=self.BORDER_DEFAULT)
+                lbl.config(bg=self.BG_SURFACE, fg=self.TEXT_MUTED, text=f"[ ] {text}")
 
         def _toggle(_e=None):
             if not self.is_scanning:
@@ -390,60 +418,84 @@ class LazarusApp:
             style.theme_use("clam")
 
         style.configure(
-            "V5.Treeview",
+            "Lazarus.Treeview",
             background=self.BG_SURFACE, foreground=self.TEXT_PRIMARY, fieldbackground=self.BG_SURFACE,
-            bordercolor=self.BORDER, borderwidth=0, rowheight=30, font=(self.mono_font, 9),
+            bordercolor=self.BORDER_DEFAULT, borderwidth=0, rowheight=30, font=(self.mono_font, 9),
         )
         style.configure(
-            "V5.Treeview.Heading",
-            background=self.BG_ELEVATED, foreground=self.TEXT_PRIMARY, relief="flat",
-            borderwidth=0, padding=(12, 8), font=(self.mono_font, 9, "bold"),
+            "Lazarus.Treeview.Heading",
+            background=self.BG_SUBTLE, foreground=self.TEXT_MUTED, relief="flat",
+            borderwidth=0, padding=(12, 8), font=(self.mono_font, 8, "bold"),
         )
         style.map(
-            "V5.Treeview.Heading",
-            background=[("active", self.BORDER), ("pressed", self.BORDER_STRONG)],
+            "Lazarus.Treeview.Heading",
+            background=[("active", self.BG_ELEVATED), ("pressed", self.BG_ELEVATED)],
             foreground=[("active", self.TEXT_PRIMARY), ("pressed", self.TEXT_PRIMARY)],
         )
         style.map(
-            "V5.Treeview",
-            background=[("selected", self.TEXT_PRIMARY)],
-            foreground=[("selected", self.BG_CANVAS)],
+            "Lazarus.Treeview",
+            background=[("selected", self.ACCENT_BG)],
+            foreground=[("selected", self.ACCENT_FG)],
         )
         style.configure(
-            "V5.Vertical.TScrollbar",
-            background=self.BORDER, troughcolor=self.BG_CANVAS, bordercolor=self.BG_CANVAS,
+            "Lazarus.Vertical.TScrollbar",
+            background=self.BORDER_DEFAULT, troughcolor=self.BG_CANVAS, bordercolor=self.BG_CANVAS,
             arrowcolor=self.TEXT_MUTED, relief="flat",
         )
 
-        self.shell = tk.Frame(self.root, bg=self.BG_CANVAS, padx=26, pady=18)
+        self.shell = tk.Frame(self.root, bg=self.BG_CANVAS)
         self.shell.pack(fill=tk.BOTH, expand=True)
 
-        top_bar = tk.Frame(self.shell, bg=self.BG_CANVAS)
-        top_bar.pack(fill=tk.X, pady=(0, 12))
+        # Signature 42px Terminal Status Bar (full width, 1px subtle divider)
+        status_bar = tk.Frame(self.shell, bg=self.BG_SUBTLE, height=42, padx=22)
+        status_bar.pack(fill=tk.X)
+        status_bar.pack_propagate(False)
 
-        brand = tk.Frame(top_bar, bg=self.BG_CANVAS)
-        brand.pack(side=tk.LEFT)
-        tk.Label(brand, text="ЛАЗАРЬ", bg=self.BG_CANVAS, fg=self.TEXT_PRIMARY, font=(self.mono_font, 17, "bold")).pack(side=tk.LEFT)
+        left_bar = tk.Frame(status_bar, bg=self.BG_SUBTLE)
+        left_bar.pack(side=tk.LEFT, fill=tk.Y)
 
-        ver_box = tk.Frame(brand, bg=self.TEXT_PRIMARY, padx=1, pady=1)
-        ver_box.pack(side=tk.LEFT, padx=(10, 0), pady=(2, 0))
-        tk.Label(ver_box, text=f"v{VERSION}", bg=self.BG_CANVAS, fg=self.TEXT_PRIMARY, font=(self.mono_font, 8, "bold"), padx=6, pady=2).pack()
+        dots = tk.Canvas(left_bar, width=48, height=16, bg=self.BG_SUBTLE, highlightthickness=0, bd=0)
+        dots.pack(side=tk.LEFT, pady=13)
+        dots.create_oval(2, 4, 10, 12, fill=self.DOT_1, outline="")
+        dots.create_oval(16, 4, 24, 12, fill=self.DOT_2, outline="")
+        dots.create_oval(30, 4, 38, 12, fill=self.DOT_3, outline="")
 
-        tk.Label(brand, text="// LOCAL RECOVERY SYSTEM", bg=self.BG_CANVAS, fg=self.TEXT_MUTED, font=(self.mono_font, 9)).pack(side=tk.LEFT, padx=(12, 0), pady=(3, 0))
+        tk.Label(
+            left_bar, text="~/lazarus", bg=self.BG_SUBTLE, fg=self.TEXT_SECONDARY,
+            font=(self.mono_font, 9, "bold"),
+        ).pack(side=tk.LEFT, padx=(6, 0))
+        tk.Label(
+            left_bar, text=f"v{VERSION}", bg=self.BG_SUBTLE, fg=self.TEXT_MUTED,
+            font=(self.mono_font, 8),
+        ).pack(side=tk.LEFT, padx=(10, 0))
 
-        right_hdr = tk.Frame(top_bar, bg=self.BG_CANVAS)
-        right_hdr.pack(side=tk.RIGHT)
+        right_bar = tk.Frame(status_bar, bg=self.BG_SUBTLE)
+        right_bar.pack(side=tk.RIGHT, fill=tk.Y)
+
+        theme_w, _ = self._make_btn(
+            right_bar, THEME_LABELS.get(self._theme_mode, "◐ DARK"), self._toggle_theme,
+            variant="ghost", padx=9, pady=2,
+        )
+        theme_w.pack(side=tk.RIGHT, pady=8)
+
         if sys.platform.startswith("win") and not self._is_elevated:
-            adm_w, _ = self._make_btn(right_hdr, "ДОСТУП К ДИСКАМ (АДМИН)", self._on_request_admin, variant="strong", padx=10, pady=4)
-            adm_w.pack(side=tk.LEFT, padx=(0, 10))
-        tk.Label(right_hdr, text="OFFLINE", bg=self.BG_CANVAS, fg=self.TEXT_MUTED, font=(self.mono_font, 9)).pack(side=tk.LEFT, padx=(0, 10), pady=(1, 0))
+            adm_w, _ = self._make_btn(
+                right_bar, "АДМИН", self._on_request_admin, variant="ghost", padx=9, pady=2
+            )
+            adm_w.pack(side=tk.RIGHT, padx=(0, 8), pady=8)
 
-        theme_w, _ = self._make_btn(right_hdr, THEME_LABELS.get(self._theme_mode, "◐ DARK"), self._toggle_theme, variant="strong", padx=10, pady=3)
-        theme_w.pack(side=tk.LEFT)
+        tk.Label(
+            right_bar, text="LOCAL-FIRST  /  OFFLINE  /  READ-ONLY",
+            bg=self.BG_SUBTLE, fg=self.TEXT_MUTED, font=(self.mono_font, 8),
+        ).pack(side=tk.RIGHT, padx=(0, 14))
 
-        tk.Frame(self.shell, bg=self.BORDER_STRONG, height=1).pack(fill=tk.X, pady=(0, 18))
+        tk.Frame(self.shell, bg=self.BORDER_SUBTLE, height=1).pack(fill=tk.X)
 
-        self.screen_container = tk.Frame(self.shell, bg=self.BG_CANVAS)
+        # Main padded canvas area
+        body = tk.Frame(self.shell, bg=self.BG_CANVAS, padx=28, pady=22)
+        body.pack(fill=tk.BOTH, expand=True)
+
+        self.screen_container = tk.Frame(body, bg=self.BG_CANVAS)
         self.screen_container.pack(fill=tk.BOTH, expand=True)
 
         self._build_home_screen()
@@ -461,16 +513,41 @@ class LazarusApp:
     def _build_home_screen(self):
         self.home_frame = tk.Frame(self.screen_container, bg=self.BG_CANVAS)
 
-        hero = tk.Frame(self.home_frame, bg=self.BG_CANVAS)
-        hero.pack(fill=tk.X, pady=(0, 14))
-        tk.Label(hero, text="> ВЫБЕРИТЕ НОСИТЕЛЬ", bg=self.BG_CANVAS, fg=self.TEXT_PRIMARY, font=(self.mono_font, 13, "bold")).pack(side=tk.LEFT)
-        tk.Label(hero, textvariable=self.home_status_var, bg=self.BG_CANVAS, fg=self.TEXT_MUTED, font=(self.mono_font, 9)).pack(side=tk.RIGHT, pady=(2, 0))
+        # Clean editorial header block
+        header = tk.Frame(self.home_frame, bg=self.BG_CANVAS)
+        header.pack(fill=tk.X, pady=(0, 18))
+
+        title_row = tk.Frame(header, bg=self.BG_CANVAS)
+        title_row.pack(fill=tk.X)
+        tk.Label(
+            title_row, text="ЛАЗАРЬ_", bg=self.BG_CANVAS, fg=self.TEXT_PRIMARY,
+            font=(self.mono_font, 20, "bold"),
+        ).pack(side=tk.LEFT)
+        tk.Label(
+            title_row, textvariable=self.home_status_var, bg=self.BG_CANVAS, fg=self.TEXT_MUTED,
+            font=(self.mono_font, 9),
+        ).pack(side=tk.RIGHT, pady=(6, 0))
+
+        tk.Label(
+            header,
+            text="$ автономное восстановление удалённых файлов с дисков, флешек и Android (MTP)",
+            bg=self.BG_CANVAS, fg=self.TEXT_SECONDARY, font=(self.sans_font, 10), anchor="w",
+        ).pack(fill=tk.X, pady=(4, 0))
+
+        # Section divider `// носители`
+        sec_row = tk.Frame(self.home_frame, bg=self.BG_CANVAS)
+        sec_row.pack(fill=tk.X, pady=(0, 10))
+        tk.Label(
+            sec_row, text="// НОСИТЕЛИ", bg=self.BG_CANVAS, fg=self.TEXT_MUTED,
+            font=(self.mono_font, 8, "bold"),
+        ).pack(side=tk.LEFT)
+        tk.Frame(sec_row, bg=self.BORDER_SUBTLE, height=1).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(12, 0), pady=6)
 
         cards_outer = tk.Frame(self.home_frame, bg=self.BG_CANVAS)
         cards_outer.pack(fill=tk.BOTH, expand=True)
 
         self.cards_canvas = tk.Canvas(cards_outer, bg=self.BG_CANVAS, highlightthickness=0, bd=0)
-        cards_sb = ttk.Scrollbar(cards_outer, orient="vertical", command=self.cards_canvas.yview, style="V5.Vertical.TScrollbar")
+        cards_sb = ttk.Scrollbar(cards_outer, orient="vertical", command=self.cards_canvas.yview, style="Lazarus.Vertical.TScrollbar")
         self.cards_canvas.configure(yscrollcommand=cards_sb.set)
         self.cards_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         cards_sb.pack(side=tk.RIGHT, fill=tk.Y)
@@ -507,16 +584,21 @@ class LazarusApp:
         self.cards_canvas.bind("<Enter>", _bind_wheel)
         self.cards_canvas.bind("<Leave>", self._unbind_home_wheel)
 
-        tk.Frame(self.home_frame, bg=self.BORDER, height=1).pack(fill=tk.X, pady=(12, 12))
+        tk.Frame(self.home_frame, bg=self.BORDER_SUBTLE, height=1).pack(fill=tk.X, pady=(14, 14))
         bottom_bar = tk.Frame(self.home_frame, bg=self.BG_CANVAS)
         bottom_bar.pack(fill=tk.X)
 
-        ref_w, _ = self._make_btn(bottom_bar, "↻ ОБНОВИТЬ СПИСОК", self.refresh_sources_async, variant="strong", padx=13, pady=7)
+        ref_w, _ = self._make_btn(bottom_bar, "↻ ОБНОВИТЬ СПИСОК", self.refresh_sources_async, variant="primary", padx=14, pady=7)
         ref_w.pack(side=tk.LEFT, padx=(0, 8))
-        fld_w, _ = self._make_btn(bottom_bar, "./ВЫБРАТЬ ПАПКУ", self.pick_phone_folder, padx=13, pady=7)
+        fld_w, _ = self._make_btn(bottom_bar, "./ВЫБРАТЬ ПАПКУ", self.pick_phone_folder, padx=14, pady=7)
         fld_w.pack(side=tk.LEFT, padx=(0, 8))
-        img_w, _ = self._make_btn(bottom_bar, "./ОБРАЗ ДИСКА", self.pick_image_file, padx=13, pady=7)
+        img_w, _ = self._make_btn(bottom_bar, "./ОБРАЗ ДИСКА", self.pick_image_file, padx=14, pady=7)
         img_w.pack(side=tk.LEFT)
+
+        tk.Label(
+            bottom_bar, text="0x00 // EOF", bg=self.BG_CANVAS, fg=self.TEXT_MUTED,
+            font=(self.mono_font, 8),
+        ).pack(side=tk.RIGHT, pady=(6, 0))
 
     def _source_visual_meta(self, src: dict):
         kind = src.get("kind", "disk")
@@ -526,27 +608,27 @@ class LazarusApp:
 
         if kind == "win_mtp":
             title = src.get("mtp_name") or lbl.replace("[Телефон Android / MTP]", "").strip() or "Телефон Android"
-            return "ТЕЛЕФОН", self.TEXT_PRIMARY, self.BG_CANVAS, title, "WPD MTP · фото, видео, скриншоты, кэш Telegram / WhatsApp"
+            return "MTP", True, title, "Windows WPD · фото, видео, скриншоты, кэш мессенджеров"
         if kind == "phone":
             raw_name = os.path.basename(src.get("device", "")) or lbl
             if fs == "MTP":
                 clean_mtp = re.sub(r"^(?:mtp|gphoto2):host=", "", raw_name, flags=re.IGNORECASE)
                 parts = [p for p in clean_mtp.split("_") if p]
                 title = " ".join(parts[:-1]) if (len(parts) >= 3 and len(parts[-1]) >= 10 and any(c.isdigit() for c in parts[-1])) else (clean_mtp.replace("_", " ").strip() or raw_name)
-                return "ТЕЛЕФОН", self.TEXT_PRIMARY, self.BG_CANVAS, title, "Android MTP · быстрый D-Bus режим · фото, видео, кэш"
+                return "MTP", True, title, "Android MTP (D-Bus) · фото, видео, скриншоты, кэш мессенджеров"
             if fs == "IOS_BACKUP":
-                return "IPHONE", self.TEXT_PRIMARY, self.BG_CANVAS, raw_name, "Локальная резервная копия iPhone"
+                return "IOS", True, raw_name, "Локальная резервная копия iPhone"
             if fs == "HISUITE_BACKUP":
-                return "HUAWEI", self.TEXT_PRIMARY, self.BG_CANVAS, raw_name, "Локальная резервная копия Huawei HiSuite"
-            return "ПАПКА", self.BG_ELEVATED, self.TEXT_PRIMARY, raw_name, "Телефон, карта памяти или локальная копия"
+                return "BACKUP", True, raw_name, "Локальная резервная копия Huawei HiSuite"
+            return "DIR", False, raw_name, "Выбранная папка или локальная копия"
         if src.get("is_usb"):
             clean = re.sub(r"^\[[^\]]+\]\s*", "", lbl)
-            sub = " · ".join(p for p in [format_size(size_val) if size_val else "", fs, "Корзина + глубокий поиск"] if p)
-            return "USB", self.TEXT_PRIMARY, self.BG_CANVAS, clean, sub
+            sub = " · ".join(p for p in [format_size(size_val) if size_val else "", fs, "корзина + глубокий поиск"] if p)
+            return "USB", True, clean, sub
         clean = re.sub(r"^\[[^\]]+\]\s*", "", lbl)
-        badge = "SSD" if src.get("is_ssd") else "ДИСК"
-        sub = " · ".join(p for p in [format_size(size_val) if size_val else "", fs, "Корзина + NTFS + глубокий поиск"] if p)
-        return badge, self.BG_ELEVATED, self.TEXT_PRIMARY, clean, sub
+        badge = "SSD" if src.get("is_ssd") else "DISK"
+        sub = " · ".join(p for p in [format_size(size_val) if size_val else "", fs, "корзина + NTFS $MFT + глубокий поиск"] if p)
+        return badge, False, clean, sub
 
     def _render_device_cards(self):
         sig = tuple((s.get("kind"), s.get("device"), s.get("label")) for s in self.sources)
@@ -558,52 +640,67 @@ class LazarusApp:
             w.destroy()
 
         if not self.sources:
-            empty = tk.Frame(self.cards_inner, bg=self.BG_SURFACE, highlightbackground=self.BORDER, highlightthickness=1, padx=24, pady=28)
+            empty = tk.Frame(
+                self.cards_inner, bg=self.BG_SURFACE, highlightbackground=self.BORDER_DEFAULT,
+                highlightthickness=1, padx=24, pady=28,
+            )
             empty.pack(fill=tk.X, pady=6)
-            tk.Label(empty, text="НОСИТЕЛИ НЕ НАЙДЕНЫ", bg=self.BG_SURFACE, fg=self.TEXT_PRIMARY, font=(self.mono_font, 11, "bold")).pack(anchor="w")
+            tk.Label(empty, text="[0] НОСИТЕЛИ НЕ НАЙДЕНЫ", bg=self.BG_SURFACE, fg=self.TEXT_PRIMARY, font=(self.mono_font, 10, "bold")).pack(anchor="w")
             tk.Label(
                 empty,
-                text="Подключите телефон (разблокируйте экран и выберите «Передача файлов») или флешку, затем нажмите «↻ ОБНОВИТЬ СПИСОК».",
-                bg=self.BG_SURFACE, fg=self.TEXT_MUTED, font=(self.mono_font, 9), wraplength=780, justify="left",
+                text="Подключите телефон (разблокируйте экран и выберите «Передача файлов») или флешку, затем нажмите «ОБНОВИТЬ СПИСОК».",
+                bg=self.BG_SURFACE, fg=self.TEXT_SECONDARY, font=(self.sans_font, 9), wraplength=780, justify="left",
             ).pack(anchor="w", pady=(8, 0))
             return
 
-        for src in self.sources:
-            badge_txt, badge_bg, badge_fg, title, subtitle = self._source_visual_meta(src)
+        for idx_s, src in enumerate(self.sources):
+            badge_txt, is_accent_badge, title, subtitle = self._source_visual_meta(src)
             card = tk.Frame(
-                self.cards_inner, bg=self.BG_CARD, highlightbackground=self.BORDER,
+                self.cards_inner, bg=self.BG_SURFACE, highlightbackground=self.BORDER_DEFAULT,
                 highlightthickness=1, padx=16, pady=13, cursor="hand2",
             )
             card.pack(fill=tk.X, pady=(0, 8))
 
-            row = tk.Frame(card, bg=self.BG_CARD, cursor="hand2")
+            row = tk.Frame(card, bg=self.BG_SURFACE, cursor="hand2")
             row.pack(fill=tk.X)
 
-            badge_wrap = tk.Frame(row, bg=self.BORDER_STRONG, padx=1, pady=1, cursor="hand2")
+            idx_lbl = tk.Label(
+                row, text=f"{idx_s + 1:02d}", bg=self.BG_SURFACE, fg=self.TEXT_MUTED,
+                font=(self.mono_font, 8), width=3, anchor="w", cursor="hand2",
+            )
+            idx_lbl.pack(side=tk.LEFT, padx=(0, 6))
+
+            badge_bg = self.ACCENT_BG if is_accent_badge else self.BG_ELEVATED
+            badge_fg = self.ACCENT_FG if is_accent_badge else self.TEXT_SECONDARY
+            badge_brd = self.ACCENT_BG if is_accent_badge else self.BORDER_DEFAULT
+            badge_wrap = tk.Frame(row, bg=badge_brd, padx=1, pady=1, cursor="hand2")
             badge_wrap.pack(side=tk.LEFT, padx=(0, 14))
-            badge = tk.Label(badge_wrap, text=badge_txt, bg=badge_bg, fg=badge_fg, font=(self.mono_font, 8, "bold"), width=9, pady=5, cursor="hand2")
+            badge = tk.Label(
+                badge_wrap, text=badge_txt, bg=badge_bg, fg=badge_fg,
+                font=(self.mono_font, 8, "bold"), width=7, pady=4, cursor="hand2",
+            )
             badge.pack()
 
-            text_col = tk.Frame(row, bg=self.BG_CARD, cursor="hand2")
+            text_col = tk.Frame(row, bg=self.BG_SURFACE, cursor="hand2")
             text_col.pack(side=tk.LEFT, fill=tk.X, expand=True)
-            t_lbl = tk.Label(text_col, text=title, bg=self.BG_CARD, fg=self.TEXT_PRIMARY, font=(self.mono_font, 10, "bold"), anchor="w", cursor="hand2")
+            t_lbl = tk.Label(text_col, text=title, bg=self.BG_SURFACE, fg=self.TEXT_PRIMARY, font=(self.mono_font, 10, "bold"), anchor="w", cursor="hand2")
             t_lbl.pack(fill=tk.X)
-            s_lbl = tk.Label(text_col, text=subtitle, bg=self.BG_CARD, fg=self.TEXT_MUTED, font=(self.mono_font, 8), anchor="w", cursor="hand2")
-            s_lbl.pack(fill=tk.X, pady=(3, 0))
+            s_lbl = tk.Label(text_col, text=subtitle, bg=self.BG_SURFACE, fg=self.TEXT_SECONDARY, font=(self.sans_font, 9), anchor="w", cursor="hand2")
+            s_lbl.pack(fill=tk.X, pady=(2, 0))
 
-            arrow = tk.Label(row, text="→", bg=self.BG_CARD, fg=self.TEXT_MUTED, font=(self.mono_font, 13, "bold"), cursor="hand2")
+            arrow = tk.Label(row, text="→", bg=self.BG_SURFACE, fg=self.TEXT_MUTED, font=(self.mono_font, 12), cursor="hand2")
             arrow.pack(side=tk.RIGHT, padx=(10, 2))
 
-            self._bind_card_events(card, row, text_col, t_lbl, s_lbl, arrow, badge_wrap, badge, src)
+            self._bind_card_events(card, row, idx_lbl, text_col, t_lbl, s_lbl, arrow, badge_wrap, badge, src)
 
-    def _bind_card_events(self, card, row, text_col, t_lbl, s_lbl, arrow, badge_wrap, badge, src):
-        # Bind hover ONLY on outer card (prevents 8x child enter/leave redraw storm!)
+    def _bind_card_events(self, card, row, idx_lbl, text_col, t_lbl, s_lbl, arrow, badge_wrap, badge, src):
         def _set_hover(on: bool):
-            bg = self.BG_CARD_HOVER if on else self.BG_CARD
-            brd = self.BORDER_STRONG if on else self.BORDER
+            bg = self.BG_ELEVATED if on else self.BG_SURFACE
+            brd = self.BORDER_STRONG if on else self.BORDER_DEFAULT
             arr_fg = self.TEXT_PRIMARY if on else self.TEXT_MUTED
             card.config(bg=bg, highlightbackground=brd)
             row.config(bg=bg)
+            idx_lbl.config(bg=bg)
             text_col.config(bg=bg)
             t_lbl.config(bg=bg)
             s_lbl.config(bg=bg)
@@ -611,53 +708,56 @@ class LazarusApp:
 
         card.bind("<Enter>", lambda _e: _set_hover(True))
         card.bind("<Leave>", lambda _e: _set_hover(False))
-        for w in (card, row, badge_wrap, badge, text_col, t_lbl, s_lbl, arrow):
+        for w in (card, row, idx_lbl, badge_wrap, badge, text_col, t_lbl, s_lbl, arrow):
             w.bind("<Button-1>", lambda _e, s=src: self._open_workspace(s))
 
     def _build_workspace_screen(self):
         self.work_frame = tk.Frame(self.screen_container, bg=self.BG_CANVAS)
 
+        # Navigation & Selected Device Header
         nav_row = tk.Frame(self.work_frame, bg=self.BG_CANVAS)
         nav_row.pack(fill=tk.X, pady=(0, 14))
 
-        back_w, self.back_btn = self._make_btn(nav_row, "← НОСИТЕЛИ", self._go_back_home, variant="strong", padx=11, pady=5)
+        back_w, self.back_btn = self._make_btn(nav_row, "← НОСИТЕЛИ", self._go_back_home, padx=11, pady=5)
         back_w.pack(side=tk.LEFT, padx=(0, 14))
 
-        ws_badge_wrap = tk.Frame(nav_row, bg=self.BORDER_STRONG, padx=1, pady=1)
+        ws_badge_wrap = tk.Frame(nav_row, bg=self.ACCENT_BG, padx=1, pady=1)
         ws_badge_wrap.pack(side=tk.LEFT, padx=(0, 10))
-        self.ws_badge = tk.Label(ws_badge_wrap, text="ДИСК", bg=self.TEXT_PRIMARY, fg=self.BG_CANVAS, font=(self.mono_font, 8, "bold"), padx=9, pady=4)
+        self.ws_badge = tk.Label(ws_badge_wrap, text="DISK", bg=self.ACCENT_BG, fg=self.ACCENT_FG, font=(self.mono_font, 8, "bold"), padx=9, pady=4)
         self.ws_badge.pack()
 
-        tk.Label(nav_row, textvariable=self.ws_title_var, bg=self.BG_CANVAS, fg=self.TEXT_PRIMARY, font=(self.mono_font, 13, "bold")).pack(side=tk.LEFT)
+        tk.Label(nav_row, textvariable=self.ws_title_var, bg=self.BG_CANVAS, fg=self.TEXT_PRIMARY, font=(self.mono_font, 12, "bold")).pack(side=tk.LEFT)
 
-        flt_w, self.filters_btn = self._make_btn(nav_row, "ФИЛЬТРЫ ▸", self._toggle_filters, variant="secondary", padx=11, pady=5)
+        flt_w, self.filters_btn = self._make_btn(nav_row, "ФИЛЬТРЫ ▸", self._toggle_filters, padx=11, pady=5)
         flt_w.pack(side=tk.RIGHT)
 
-        self.done_banner = tk.Frame(self.work_frame, bg=self.TEXT_PRIMARY, highlightbackground=self.BORDER_STRONG, highlightthickness=1)
-        self.done_label = tk.Label(self.done_banner, text="", bg=self.TEXT_PRIMARY, fg=self.BG_CANVAS, font=(self.mono_font, 10, "bold"), padx=14, pady=10, anchor="w")
+        # Monochrome Completion Banner
+        self.done_banner = tk.Frame(self.work_frame, bg=self.ACCENT_BG, highlightbackground=self.ACCENT_BG, highlightthickness=1)
+        self.done_label = tk.Label(self.done_banner, text="", bg=self.ACCENT_BG, fg=self.ACCENT_FG, font=(self.mono_font, 9, "bold"), padx=14, pady=10, anchor="w")
         self.done_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        done_open_w, _ = self._make_btn(self.done_banner, "ОТКРЫТЬ ПАПКУ", self.open_output_dir, variant="strong", padx=14, pady=6)
-        done_open_w.pack(side=tk.RIGHT, padx=12, pady=7)
+        done_open_w, _ = self._make_btn(self.done_banner, "ОТКРЫТЬ ПАПКУ", self.open_output_dir, padx=12, pady=5)
+        done_open_w.pack(side=tk.RIGHT, padx=12, pady=6)
 
-        self.setup_card = tk.Frame(self.work_frame, bg=self.BG_SURFACE, highlightbackground=self.BORDER, highlightthickness=1)
+        # Destination & Collapsible Filters Surface Card
+        self.setup_card = tk.Frame(self.work_frame, bg=self.BG_SURFACE, highlightbackground=self.BORDER_DEFAULT, highlightthickness=1)
         self.setup_card.pack(fill=tk.X, pady=(0, 14))
         s_in = tk.Frame(self.setup_card, bg=self.BG_SURFACE, padx=16, pady=12)
         s_in.pack(fill=tk.X)
 
         dest_row = tk.Frame(s_in, bg=self.BG_SURFACE)
         dest_row.pack(fill=tk.X)
-        tk.Label(dest_row, text="СОХРАНИТЬ В:", bg=self.BG_SURFACE, fg=self.TEXT_MUTED, font=(self.mono_font, 9, "bold")).pack(side=tk.LEFT, padx=(0, 10))
-        out_border = tk.Frame(dest_row, bg=self.BORDER, padx=1, pady=1)
+        tk.Label(dest_row, text="СОХРАНИТЬ В", bg=self.BG_SURFACE, fg=self.TEXT_MUTED, font=(self.mono_font, 8, "bold")).pack(side=tk.LEFT, padx=(0, 12))
+        out_border = tk.Frame(dest_row, bg=self.BORDER_DEFAULT, padx=1, pady=1)
         out_border.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
         tk.Entry(
-            out_border, textvariable=self.out_var, bg=self.BG_ELEVATED, fg=self.TEXT_PRIMARY,
-            relief="flat", bd=0, font=(self.mono_font, 10), insertbackground=self.TEXT_PRIMARY,
+            out_border, textvariable=self.out_var, bg=self.BG_CANVAS, fg=self.TEXT_PRIMARY,
+            relief="flat", bd=0, font=(self.mono_font, 9), insertbackground=self.TEXT_PRIMARY,
         ).pack(fill=tk.BOTH, expand=True, padx=10, pady=6)
-        pick_out_w, _ = self._make_btn(dest_row, "ИЗМЕНИТЬ...", self.pick_output_dir, variant="strong", padx=12, pady=5)
+        pick_out_w, _ = self._make_btn(dest_row, "ИЗМЕНИТЬ", self.pick_output_dir, padx=12, pady=5)
         pick_out_w.pack(side=tk.LEFT)
 
         self.filters_panel = tk.Frame(s_in, bg=self.BG_SURFACE)
-        tk.Frame(self.filters_panel, bg=self.BORDER, height=1).pack(fill=tk.X, pady=(12, 10))
+        tk.Frame(self.filters_panel, bg=self.BORDER_SUBTLE, height=1).pack(fill=tk.X, pady=(12, 10))
 
         types_row = tk.Frame(self.filters_panel, bg=self.BG_SURFACE)
         types_row.pack(fill=tk.X)
@@ -670,59 +770,62 @@ class LazarusApp:
         self._make_toggle_chip(types_row, "Превью", self.opt_partials).pack(side=tk.RIGHT, padx=(0, 6))
 
         self.phone_zones_frame = tk.Frame(self.filters_panel, bg=self.BG_SURFACE)
-        tk.Label(self.phone_zones_frame, text="ЗОНЫ ТЕЛЕФОНА:", bg=self.BG_SURFACE, fg=self.TEXT_MUTED, font=(self.mono_font, 9)).pack(side=tk.LEFT, padx=(0, 8))
+        tk.Label(self.phone_zones_frame, text="ЗОНЫ:", bg=self.BG_SURFACE, fg=self.TEXT_MUTED, font=(self.mono_font, 8, "bold")).pack(side=tk.LEFT, padx=(0, 8))
         for lbl, var in [
-            ("Мессенджеры и кэш", self.opt_zone_messengers),
             ("Камера", self.opt_zone_camera),
             ("Скриншоты и загрузки", self.opt_zone_media),
+            ("Мессенджеры и кэш", self.opt_zone_messengers),
             ("Остальные папки", self.opt_zone_other_android),
         ]:
             self._make_toggle_chip(self.phone_zones_frame, lbl, var).pack(side=tk.LEFT, padx=(0, 6))
 
+        # Action Controls + Live Counter
         ctrl_row = tk.Frame(self.work_frame, bg=self.BG_CANVAS)
         ctrl_row.pack(fill=tk.X, pady=(0, 14))
         start_w, self.start_btn = self._make_btn(ctrl_row, "НАЧАТЬ ВОССТАНОВЛЕНИЕ", self.start_scan, variant="primary", padx=18, pady=9)
         start_w.pack(side=tk.LEFT, padx=(0, 8))
-        pause_w, self.pause_btn = self._make_btn(ctrl_row, "ПАУЗА", self.toggle_pause, variant="strong", padx=13, pady=9)
+        pause_w, self.pause_btn = self._make_btn(ctrl_row, "ПАУЗА", self.toggle_pause, padx=13, pady=9)
         pause_w.pack(side=tk.LEFT, padx=(0, 8))
         stop_w, self.stop_btn = self._make_btn(ctrl_row, "СТОП", self.stop_scan, variant="danger", padx=13, pady=9)
         stop_w.pack(side=tk.LEFT, padx=(0, 8))
-        open_w, self.open_btn = self._make_btn(ctrl_row, "ОТКРЫТЬ ПАПКУ", self.open_output_dir, variant="strong", padx=13, pady=9)
+        open_w, self.open_btn = self._make_btn(ctrl_row, "ОТКРЫТЬ ПАПКУ", self.open_output_dir, padx=13, pady=9)
         open_w.pack(side=tk.LEFT)
 
         self._set_btn_enabled(self.pause_btn, False)
         self._set_btn_enabled(self.stop_btn, False)
         self._set_btn_enabled(self.open_btn, False)
 
-        tk.Label(ctrl_row, textvariable=self.summary_var, bg=self.BG_CANVAS, fg=self.TEXT_PRIMARY, font=(self.mono_font, 10, "bold")).pack(side=tk.RIGHT, padx=(10, 2))
+        tk.Label(ctrl_row, textvariable=self.summary_var, bg=self.BG_CANVAS, fg=self.TEXT_PRIMARY, font=(self.mono_font, 9, "bold")).pack(side=tk.RIGHT, padx=(10, 2))
 
-        prog_card = tk.Frame(self.work_frame, bg=self.BG_SURFACE, highlightbackground=self.BORDER_STRONG, highlightthickness=1)
-        prog_card.pack(fill=tk.X, pady=(0, 12))
+        # Progress Surface Card (crisp flat 3px progress bar)
+        prog_card = tk.Frame(self.work_frame, bg=self.BG_SURFACE, highlightbackground=self.BORDER_DEFAULT, highlightthickness=1)
+        prog_card.pack(fill=tk.X, pady=(0, 14))
         p_in = tk.Frame(prog_card, bg=self.BG_SURFACE, padx=16, pady=12)
         p_in.pack(fill=tk.X)
 
         p_top = tk.Frame(p_in, bg=self.BG_SURFACE)
         p_top.pack(fill=tk.X, pady=(0, 8))
         tk.Label(p_top, textvariable=self.status_var, bg=self.BG_SURFACE, fg=self.TEXT_SECONDARY, font=(self.mono_font, 9), anchor="w").pack(side=tk.LEFT, fill=tk.X, expand=True)
-        tk.Label(p_top, textvariable=self.pct_var, bg=self.BG_SURFACE, fg=self.TEXT_PRIMARY, font=(self.mono_font, 10, "bold")).pack(side=tk.RIGHT, padx=(10, 0))
+        tk.Label(p_top, textvariable=self.pct_var, bg=self.BG_SURFACE, fg=self.TEXT_PRIMARY, font=(self.mono_font, 9, "bold")).pack(side=tk.RIGHT, padx=(10, 0))
 
-        self.progress_canvas = tk.Canvas(p_in, height=6, bg=self.BG_ELEVATED, highlightthickness=0, bd=0)
+        self.progress_canvas = tk.Canvas(p_in, height=3, bg=self.BORDER_SUBTLE, highlightthickness=0, bd=0)
         self.progress_canvas.pack(fill=tk.X)
         self.progress_canvas.bind("<Configure>", lambda _e: self._draw_progress_bar(force=True))
 
+        # Category Filter Strip
         self.cat_bar = tk.Frame(self.work_frame, bg=self.BG_CANVAS)
         self.cat_bar.pack(fill=tk.X, pady=(0, 8))
         self._cat_tab_btns = {}
         self._cat_tab_wraps = {}
         for c_name in ("Все", "Фото", "Скриншоты", "Картинки", "Видео", "Мессенджеры", "Документы"):
             is_act = c_name == self._active_filter_cat
-            tw = tk.Frame(self.cat_bar, bg=self.BORDER_STRONG if is_act else self.BORDER, padx=1, pady=1)
+            tw = tk.Frame(self.cat_bar, bg=self.BORDER_STRONG if is_act else self.BORDER_DEFAULT, padx=1, pady=1)
             tw.pack(side=tk.LEFT, padx=(0, 4))
             btn = tk.Button(
                 tw, text=c_name.upper(), command=lambda n=c_name: self._select_result_filter(n),
-                bg=self.TEXT_PRIMARY if is_act else self.BG_CANVAS,
-                fg=self.BG_CANVAS if is_act else self.TEXT_MUTED,
-                activebackground=self.TEXT_PRIMARY, activeforeground=self.BG_CANVAS,
+                bg=self.ACCENT_BG if is_act else self.BG_SURFACE,
+                fg=self.ACCENT_FG if is_act else self.TEXT_MUTED,
+                activebackground=self.ACCENT_BG, activeforeground=self.ACCENT_FG,
                 relief="flat", bd=0, highlightthickness=0,
                 font=(self.mono_font, 8, "bold" if is_act else "normal"),
                 padx=9, pady=4, cursor="hand2",
@@ -733,21 +836,22 @@ class LazarusApp:
 
         tk.Label(self.cat_bar, text="2x клик — открыть файл", bg=self.BG_CANVAS, fg=self.TEXT_MUTED, font=(self.mono_font, 8)).pack(side=tk.RIGHT, pady=(4, 0))
 
-        table_card = tk.Frame(self.work_frame, bg=self.BG_SURFACE, highlightbackground=self.BORDER_STRONG, highlightthickness=1)
+        # Results Table
+        table_card = tk.Frame(self.work_frame, bg=self.BG_SURFACE, highlightbackground=self.BORDER_DEFAULT, highlightthickness=1)
         table_card.pack(fill=tk.BOTH, expand=True)
 
-        self.tree = ttk.Treeview(table_card, columns=("folder", "file", "size"), show="headings", style="V5.Treeview")
+        self.tree = ttk.Treeview(table_card, columns=("folder", "file", "size"), show="headings", style="Lazarus.Treeview")
         self.tree.heading("folder", text="ПАПКА", anchor="w")
         self.tree.heading("file", text="ФАЙЛ", anchor="w")
         self.tree.heading("size", text="РАЗМЕР", anchor="e")
         self.tree.column("folder", width=260, anchor="w")
-        self.tree.column("file", width=480, anchor="w")
+        self.tree.column("file", width=490, anchor="w")
         self.tree.column("size", width=110, anchor="e")
         self.tree.tag_configure("even", background=self.BG_SURFACE, foreground=self.TEXT_PRIMARY)
         self.tree.tag_configure("odd", background=self.BG_SUBTLE, foreground=self.TEXT_PRIMARY)
         self.tree.bind("<Double-1>", self._open_selected_tree_file)
 
-        sb = ttk.Scrollbar(table_card, orient="vertical", command=self.tree.yview, style="V5.Vertical.TScrollbar")
+        sb = ttk.Scrollbar(table_card, orient="vertical", command=self.tree.yview, style="Lazarus.Vertical.TScrollbar")
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         sb.pack(side=tk.RIGHT, fill=tk.Y)
@@ -778,7 +882,7 @@ class LazarusApp:
         self._progress_pct = 0.0
         self.pct_var.set("0%")
         self.status_var.set("Готов к восстановлению")
-        self.summary_var.set("Найдено: 0")
+        self.summary_var.set("НАЙДЕНО: 0")
         self._draw_progress_bar(force=True)
 
     def _open_workspace(self, src: dict, reset_results: bool = True):
@@ -789,8 +893,12 @@ class LazarusApp:
         if reset_results and prev_dev != src.get("device"):
             self._reset_workspace_results()
 
-        badge_txt, badge_bg, badge_fg, title, _ = self._source_visual_meta(src)
-        self.ws_badge.config(text=badge_txt, bg=badge_bg, fg=badge_fg)
+        badge_txt, is_accent, title, _ = self._source_visual_meta(src)
+        self.ws_badge.config(
+            text=badge_txt,
+            bg=self.ACCENT_BG if is_accent else self.BG_ELEVATED,
+            fg=self.ACCENT_FG if is_accent else self.TEXT_PRIMARY,
+        )
         self.ws_title_var.set(title)
 
         src_mount = src.get("mount", "")
@@ -826,14 +934,14 @@ class LazarusApp:
     def _draw_progress_bar(self, force: bool = False):
         c = self.progress_canvas
         w = max(1, c.winfo_width())
-        h = max(6, c.winfo_height())
+        h = max(3, c.winfo_height())
         fill_w = int(w * (self._progress_pct / 100.0))
         if not force and w == self._pb_last_w and fill_w == self._pb_last_fill and self._pb_track is not None:
             return
         self._pb_last_w = w
         self._pb_last_fill = fill_w
         if self._pb_track is None:
-            self._pb_track = c.create_rectangle(0, 0, w, h, fill=self.BG_ELEVATED, width=0)
+            self._pb_track = c.create_rectangle(0, 0, w, h, fill=self.BORDER_SUBTLE, width=0)
             self._pb_fill = c.create_rectangle(0, 0, fill_w, h, fill=self.TEXT_PRIMARY, width=0)
         else:
             c.coords(self._pb_track, 0, 0, w, h)
@@ -849,7 +957,7 @@ class LazarusApp:
 
     def _prompt_admin_elevation(self, title: str, detail: str) -> bool:
         if sys.platform.startswith("win"):
-            if messagebox.askyesno(title, f"{detail}\n\nПерезапустить Лазарь от имени администратора сейчас?"):
+            if messagebox.askyesno(title, f"{detail}\n\nПерезапустить Лазарь от имени администратора?"):
                 if relaunch_as_admin():
                     self.root.destroy()
                     return True
@@ -880,7 +988,7 @@ class LazarusApp:
             self._refresh_gen += 1
             gen = self._refresh_gen
         if not silent:
-            self.home_status_var.set("Поиск носителей...")
+            self.home_status_var.set("поиск носителей...")
 
         def _worker():
             try:
@@ -902,13 +1010,13 @@ class LazarusApp:
         self.sources = merged
         self._render_device_cards()
         self.home_status_var.set(
-            "Поиск телефонов и дисков..." if is_partial else f"Найдено носителей: {len(self.sources)}"
+            "поиск устройств..." if is_partial else f"найдено: {len(self.sources)}"
         )
 
     def _apply_sources_error(self, err_text: str, gen: int = None):
         if gen is not None and gen != self._refresh_gen:
             return
-        self.home_status_var.set(f"Ошибка поиска: {err_text[:60]}")
+        self.home_status_var.set(f"[ERR] {err_text[:56]}")
 
     def pick_phone_folder(self):
         d = filedialog.askdirectory(title="Выберите папку телефона, карты памяти или резервной копии")
@@ -954,7 +1062,7 @@ class LazarusApp:
         self._open_workspace(src)
 
     def pick_output_dir(self):
-        d = filedialog.askdirectory(title="Выберите папку для сохранения (НА ДРУГОМ ДИСКЕ!)")
+        d = filedialog.askdirectory(title="Выберите папку для сохранения (на другом диске)")
         if d:
             self.out_var.set(d)
 
@@ -1032,15 +1140,15 @@ class LazarusApp:
         for c_name, btn in self._cat_tab_btns.items():
             is_act = c_name == cat
             btn.config(
-                bg=self.TEXT_PRIMARY if is_act else self.BG_CANVAS,
-                fg=self.BG_CANVAS if is_act else self.TEXT_MUTED,
+                bg=self.ACCENT_BG if is_act else self.BG_SURFACE,
+                fg=self.ACCENT_FG if is_act else self.TEXT_MUTED,
                 font=(self.mono_font, 8, "bold" if is_act else "normal"),
             )
-            self._cat_tab_wraps[c_name].config(bg=self.BORDER_STRONG if is_act else self.BORDER)
+            self._cat_tab_wraps[c_name].config(bg=self.BORDER_STRONG if is_act else self.BORDER_DEFAULT)
         self._rebuild_tree_filtered()
 
     def _rebuild_tree_filtered(self):
-        """Non-blocking chunked Treeview filter rebuild (zero UI freeze!)."""
+        """Non-blocking chunked Treeview filter rebuild."""
         self._rebuild_gen += 1
         gen = self._rebuild_gen
         self._clear_tree_fast()
@@ -1066,7 +1174,6 @@ class LazarusApp:
 
     def _add_row(self, full_path: str, folder: str, fname: str, size_str: str, bucket: str = ""):
         self._recovered_items.append((full_path, folder, fname, size_str, bucket))
-        # O(1) count check — fixes the O(N^2) len(self.tree.get_children()) bottleneck!
         if self._matches_filter(bucket) and self._tree_row_count < MAX_TREE_ROWS:
             tag = "even" if (self._row_index % 2 == 0) else "odd"
             self._row_index += 1
@@ -1077,12 +1184,12 @@ class LazarusApp:
     def _refresh_metrics_label(self):
         _, f_cnt, r_bytes, _ = self.get_metrics_snapshot()
         if f_cnt > 0:
-            self.summary_var.set(f"Найдено: {f_cnt} · {format_size(r_bytes)}")
+            self.summary_var.set(f"НАЙДЕНО: {f_cnt} · {format_size(r_bytes)}")
             if not self._open_btn_active:
                 self._open_btn_active = True
                 self._set_btn_enabled(self.open_btn, True)
         else:
-            self.summary_var.set("Найдено: 0")
+            self.summary_var.set("НАЙДЕНО: 0")
 
     # ---------- FILE PATHS, SPACE & REPORT ----------
 
@@ -1148,7 +1255,6 @@ class LazarusApp:
         return candidate
 
     def check_dest_free_space(self, out_dir: str, need_bytes: int) -> bool:
-        """Throttled disk_usage check (avoids statvfs syscall on every small file)."""
         now = time.monotonic()
         if need_bytes < 50 * 1024 * 1024 and (now - self._last_space_check_ts) < 2.0:
             return self._last_free_bytes > (need_bytes + MIN_FREE_SPACE_BYTES)
@@ -1175,12 +1281,12 @@ class LazarusApp:
         try:
             report_path = os.path.join(out_dir, "Отчёт_восстановления.txt")
             lines = [
-                f"ЛАЗАРЬ v{VERSION} — Отчёт о восстановлении данных (100% оффлайн)",
+                f"ЛАЗАРЬ v{VERSION} — отчёт о восстановлении данных (100% оффлайн)",
                 "=" * 64,
                 f"Дата: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
                 f"Носитель: {src_name}",
                 f"Прочитано: {format_size(scanned_bytes)}",
-                f"Статус: {'Завершено полностью' if completed else 'Остановлено / можно продолжить с чекпоинта'}",
+                f"Статус: {'[OK] Завершено' if completed else '[STOP] Остановлено / сохранён чекпоинт'}",
                 f"Всего сохранено файлов: {found_snap} ({format_size(rec_bytes_snap)})",
                 f"Пропущено битых фрагментов: {broken_snap}",
                 "",
@@ -1188,7 +1294,7 @@ class LazarusApp:
             ]
             for k, v in counts_snap.items():
                 if v > 0:
-                    lines.append(f"  • {k}: {v}")
+                    lines.append(f"  - {k}: {v}")
             if "Windows MTP" in src_name:
                 wpd_load_err, wpd_last_err = get_wpd_errors()
                 if wpd_load_err:
@@ -1212,14 +1318,14 @@ class LazarusApp:
         else:
             self.pause_event.set()
             self.pause_btn.config(text="ПРОДОЛЖИТЬ")
-            self.status_var.set("Пауза — можно безопасно продолжить в любой момент")
+            self.status_var.set("[PAUSE] Пауза — можно продолжить в любой момент")
 
     def stop_scan(self):
         if not self.is_scanning:
             return
         self.stop_flag.set()
         self.pause_event.clear()
-        self.status_var.set("Остановка и сохранение прогресса...")
+        self.status_var.set("Остановка и сохранение чекпоинта...")
 
     def start_scan(self):
         if self.is_scanning:
@@ -1236,9 +1342,9 @@ class LazarusApp:
 
         if src.get("kind") == "disk" and src.get("mount") and is_same_storage(out_dir, src["mount"]):
             messagebox.showerror(
-                "Опасно: тот же диск!",
-                "Папка сохранения находится на ТОМ ЖЕ диске, с которого идёт восстановление.\n\n"
-                "Запись туда может перезаписать удалённые файлы!\nВыберите папку на другом диске.",
+                "Опасно: тот же диск",
+                "Папка сохранения находится на том же диске, с которого идёт восстановление.\n\n"
+                "Запись туда может перезаписать удалённые сектора. Выберите папку на другом диске.",
             )
             return
 
@@ -1254,17 +1360,17 @@ class LazarusApp:
         if self.opt_audio.get():
             want_cats.add("Аудио")
         if not want_cats:
-            messagebox.showwarning("Ничего не выбрано", "Отметьте хотя бы один тип файлов в ФИЛЬТРАХ.")
+            messagebox.showwarning("Ничего не выбрано", "Отметьте хотя бы один тип файлов в фильтрах.")
             return
 
         if src.get("kind") in ("phone", "win_mtp") and not any(self.get_phone_zones().values()):
-            messagebox.showwarning("Зоны телефона", "В ФИЛЬТРАХ выберите хотя бы одну зону телефона.")
+            messagebox.showwarning("Зоны телефона", "В фильтрах выберите хотя бы одну зону телефона.")
             return
 
         if src.get("kind") == "disk" and not os.path.isfile(src["device"]) and not is_admin():
             if self._prompt_admin_elevation(
                 "Нужны права администратора",
-                "Для прямого чтения секторов диска/флешки требуются права администратора.",
+                "Для прямого чтения секторов диска или флешки требуются права администратора.",
             ):
                 return
 
@@ -1281,7 +1387,7 @@ class LazarusApp:
             if cp:
                 resume = messagebox.askyesno(
                     "Продолжить восстановление?",
-                    f"Найден чекпоинт для этого диска ({format_size(cp.get('offset', 0))}, найдено: {cp.get('found_count', 0)}).\n\n"
+                    f"Найден чекпоинт ({format_size(cp.get('offset', 0))}, найдено: {cp.get('found_count', 0)}).\n\n"
                     "Да — продолжить с места остановки\nНет — начать с начала",
                 )
                 if resume:
@@ -1301,8 +1407,8 @@ class LazarusApp:
                 n_dirs = len(cp.get("done_dirs") or [])
                 resume = messagebox.askyesno(
                     "Продолжить копирование телефона?",
-                    f"Найден чекпоинт (готовых папок: {n_dirs}, обработано файлов: {n_done}, сохранено: {cp.get('found_count', 0)}).\n\n"
-                    "Да — продолжить с места остановки без повторов\nНет — начать заново",
+                    f"Найден чекпоинт (папок: {n_dirs}, файлов: {n_done}, сохранено: {cp.get('found_count', 0)}).\n\n"
+                    "Да — продолжить с места остановки\nНет — начать заново",
                 )
                 if resume:
                     resume_phone_cp = cp
@@ -1357,12 +1463,12 @@ class LazarusApp:
             self._progress_pct = 100.0
             self.pct_var.set("100%")
             self._draw_progress_bar(force=True)
-            self.status_var.set(f"Готово · Сохранено файлов: {f_cnt} ({format_size(r_bytes)})")
-            self.done_label.config(text=f"ГОТОВО · СОХРАНЕНО ФАЙЛОВ: {f_cnt} ({format_size(r_bytes)})")
-            self.done_banner.pack(fill=tk.X, pady=(0, 12), before=self.setup_card)
+            self.status_var.set(f"[OK] Готово · сохранено файлов: {f_cnt} ({format_size(r_bytes)})")
+            self.done_label.config(text=f"[OK] ГОТОВО · СОХРАНЕНО: {f_cnt} ({format_size(r_bytes)})")
+            self.done_banner.pack(fill=tk.X, pady=(0, 14), before=self.setup_card)
         else:
-            msg = reason or "Остановлено пользователем · Прогресс сохранён"
+            msg = reason or "[STOP] Остановлено · прогресс сохранён в чекпоинт"
             self.status_var.set(msg)
             if f_cnt > 0:
-                self.done_label.config(text=f"СОХРАНЕНО ФАЙЛОВ: {f_cnt} ({format_size(r_bytes)})")
-                self.done_banner.pack(fill=tk.X, pady=(0, 12), before=self.setup_card)
+                self.done_label.config(text=f"[STOP] СОХРАНЕНО: {f_cnt} ({format_size(r_bytes)})")
+                self.done_banner.pack(fill=tk.X, pady=(0, 14), before=self.setup_card)
