@@ -102,6 +102,7 @@ jobs:
         shell: pwsh
         run: |
           pyinstaller --noconfirm --onefile --windowed `
+            --icon .github/assets/lazarus-logo.ico `
             --paths . `
             --collect-submodules lazarus `
             --collect-all comtypes `
@@ -208,7 +209,7 @@ jobs:
         run: python3 -m pip install --upgrade pip pyinstaller
       - name: Build Lazarus v8 macOS App
         run: |
-          pyinstaller --noconfirm --onefile --windowed --paths . --collect-submodules lazarus --name "Lazarus_v8_macOS" desktop/vernifile_v5.py
+          pyinstaller --noconfirm --onefile --windowed --icon .github/assets/lazarus-logo.icns --paths . --collect-submodules lazarus --name "Lazarus_v8_macOS" desktop/vernifile_v5.py
           cd dist && zip -r Lazarus_v8_macOS.zip Lazarus_v8_macOS.app
       - uses: actions/upload-artifact@v4
         with:
