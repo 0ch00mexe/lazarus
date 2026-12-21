@@ -168,7 +168,7 @@ jobs:
             exit 1
           }
           Remove-Item -LiteralPath $wpdStage -Recurse -Force
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: Lazarus_v8_Windows
           path: dist/Lazarus_v8_Windows.exe
@@ -190,7 +190,7 @@ jobs:
         run: python3 -m unittest discover -s tests -v
       - name: Build Lazarus v8 Linux Binary
         run: pyinstaller --noconfirm --onefile --windowed --paths . --collect-submodules lazarus --name "Lazarus_v8_Linux" desktop/vernifile_v5.py
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: Lazarus_v8_Linux
           path: dist/Lazarus_v8_Linux
@@ -213,7 +213,7 @@ jobs:
         run: |
           pyinstaller --noconfirm --onefile --windowed --icon .github/assets/lazarus-logo.icns --paths . --collect-submodules lazarus --name "Lazarus_v8_macOS" desktop/vernifile_v5.py
           cd dist && zip -r Lazarus_v8_macOS.zip Lazarus_v8_macOS.app
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: Lazarus_v8_macOS
           path: dist/Lazarus_v8_macOS.zip
