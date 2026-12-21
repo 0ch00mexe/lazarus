@@ -236,7 +236,7 @@ jobs:
           name: Lazarus_v8_Linux
           path: release-artifacts
       - name: Publish Windows & Linux to GitHub Release immediately
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           tag_name: ${{ inputs.release_tag || github.ref_name }}
           name: Лазарь ${{ inputs.release_tag || github.ref_name }}
@@ -258,7 +258,7 @@ jobs:
           name: Lazarus_v8_macOS
           path: release-artifacts
       - name: Attach macOS build to the same GitHub Release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           tag_name: ${{ inputs.release_tag || github.ref_name }}
           name: Лазарь ${{ inputs.release_tag || github.ref_name }}
