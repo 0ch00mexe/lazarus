@@ -172,6 +172,7 @@ jobs:
         with:
           name: Lazarus_v8_Windows
           path: dist/Lazarus_v8_Windows.exe
+          retention-days: 3
 
   build-linux:
     runs-on: ubuntu-latest
@@ -193,6 +194,7 @@ jobs:
         with:
           name: Lazarus_v8_Linux
           path: dist/Lazarus_v8_Linux
+          retention-days: 3
 
   build-macos:
     if: ${{ github.event_name == 'push' || inputs.include_macos }}
@@ -215,6 +217,7 @@ jobs:
         with:
           name: Lazarus_v8_macOS
           path: dist/Lazarus_v8_macOS.zip
+          retention-days: 3
       - id: mark_built
         run: echo "built=true" >> "$GITHUB_OUTPUT"
 
@@ -233,7 +236,7 @@ jobs:
           name: Lazarus_v8_Linux
           path: release-artifacts
       - name: Publish Windows & Linux to GitHub Release immediately
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ inputs.release_tag || github.ref_name }}
           name: Лазарь ${{ inputs.release_tag || github.ref_name }}
@@ -255,7 +258,7 @@ jobs:
           name: Lazarus_v8_macOS
           path: release-artifacts
       - name: Attach macOS build to the same GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ inputs.release_tag || github.ref_name }}
           name: Лазарь ${{ inputs.release_tag || github.ref_name }}
