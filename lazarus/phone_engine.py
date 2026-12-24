@@ -7,6 +7,7 @@ import re
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -48,6 +49,7 @@ from .utils import (
     clean_linux_subproc_env,
     force_kill_process,
     format_size,
+    open_new_binary_nofollow,
     win_keep_awake,
     win_soft_reset_wpd_device,
 )
@@ -173,35 +175,96 @@ def _copy_via_gio_watched(
         return False, 0, str(exc)[:100]
 
 
-def extract_thumbdata_jpegs(app, thumb_path: str, out_dir: str, seen: set, gio_ctx=None) -> int:
+def _is_contained_in(base_dir: str, candidate: str) -> bool:
+    """Return True iff candidate is a non-symlink path strictly inside base_dir."""
+    if not base_dir or not candidate:
+        return False
+    try:
+        if os.path.islink(candidate):
+            return False
+        base_real = os.path.realpath(base_dir)
+        cand_real = os.path.realpath(candidate)
+        return cand_real != base_real and os.path.commonpath([base_real, cand_real]) == base_real
+    except (OSError, ValueError):
+        return False
+
+
+def _read_jsonl_complete_lines(path: str, pos: int):
+    """Read only newline-terminated UTF-8 lines from `path` starting at byte offset `pos`.
+
+    Prevents torn JSONL lines and split multi-byte UTF-8 Cyrillic characters across reads.
+    """
+    try:
+        with open(path, "rb") as ef:
+            ef.seek(pos)
+            raw = ef.read()
+    except OSError:
+        return pos, []
+    if not raw:
+        return pos, []
+    last_nl = raw.rfind(b"\n")
+    if last_nl == -1:
+        return pos, []
+    complete = raw[: last_nl + 1]
+    new_pos = pos + len(complete)
+    lines = [
+        ln.strip()
+        for ln in complete.decode("utf-8", errors="replace").splitlines()
+        if ln.strip()
+    ]
+    return new_pos, lines
+
+
+def extract_thumbdata_jpegs(app, thumb_path: str, out_dir: str, seen: set, gio_ctx=None, pre_size=None, io_state=None) -> int:
     """Extract intact JPEGs from Android `.thumbdata*` cache containers.
 
-    Fixes v8.0.7 issues:
-      - On GVFS MTP, stages .thumbdata locally via fast `gio copy` first (10-20x faster!)
-      - Fixes chunk-overlap bug where short FUSE reads wiped overlap & re-hashed JPEGs
-      - Respects pause_event & stop_flag
+    Fixes v8.0.7 & v8.2.1 issues:
+      - On Linux GVFS MTP, ALWAYS stages via pure D-Bus `gio copy` (never touches FUSE stat/open!)
+      - Fixes chunk-overlap bug where short reads wiped overlap & re-hashed JPEGs
+      - Respects pause_event & stop_flag and never follows symlinks on output write
     """
     extracted_bytes = 0
     local_tmp = ""
     read_path = thumb_path
+    is_gvfs_src = bool(gio_ctx is not None and gio_ctx.get("bin") and "/gvfs/" in thumb_path.lower())
 
     try:
-        src_sz = 0
-        try:
-            src_sz = os.path.getsize(thumb_path)
-        except OSError:
-            pass
+        src_sz = pre_size if pre_size is not None else 0
+        if not is_gvfs_src and src_sz <= 0:
+            try:
+                st = os.lstat(thumb_path)
+                if not stat.S_ISREG(st.st_mode):
+                    return 0
+                src_sz = st.st_size
+            except OSError:
+                if io_state is not None:
+                    io_state["err"] = True
+                return 0
 
-        # Fast-stage large .thumbdata from GVFS MTP to local SSD before parsing!
-        if gio_ctx and gio_ctx.get("enabled") and gio_ctx.get("bin") and src_sz >= 2 * 1024 * 1024:
-            if app.check_dest_free_space(out_dir, src_sz):
-                gio_ctx["seq"] = gio_ctx.get("seq", 0) + 1
-                local_tmp = os.path.join(out_dir, f"._lazarus_thumb_{os.getpid()}_{gio_ctx['seq']}.bin")
-                ok, _, _ = _copy_via_gio_watched(
-                    app, thumb_path, local_tmp, os.path.basename(thumb_path), src_sz, gio_ctx
-                )
-                if ok and os.path.isfile(local_tmp):
-                    read_path = local_tmp
+        # On GVFS MTP, ALWAYS stage .thumbdata locally via D-Bus `gio copy` (never fall back to FUSE!)
+        if is_gvfs_src:
+            if not gio_ctx.get("enabled"):
+                if io_state is not None:
+                    io_state["err"] = True
+                return 0
+            if src_sz > 0 and not app.check_dest_free_space(out_dir, src_sz):
+                app.stop_flag.set()
+                if io_state is not None:
+                    io_state["stopped"] = True
+                return 0
+            gio_ctx["seq"] = gio_ctx.get("seq", 0) + 1
+            local_tmp = os.path.join(out_dir, f"._lazarus_thumb_{os.getpid()}_{gio_ctx['seq']}.bin")
+            ok, _, g_err = _copy_via_gio_watched(
+                app, thumb_path, local_tmp, os.path.basename(thumb_path), src_sz, gio_ctx
+            )
+            if not ok or not os.path.isfile(local_tmp):
+                if io_state is not None:
+                    if g_err == "stopped":
+                        io_state["stopped"] = True
+                    else:
+                        io_state["err"] = True
+                return 0
+            read_path = local_tmp
 
         with open(read_path, "rb") as tf:
             chunk_sz = 8 * 1024 * 1024
@@ -234,7 +297,7 @@ def extract_thumbdata_jpegs(app, thumb_path: str, out_dir: str, seen: set, gio_c
                         fp = hashlib.md5(payload).hexdigest()
                         if fp not in seen and app.check_dest_free_space(out_dir, len(payload)):
                             dest = app.make_sorted_path(out_dir, "Превью и кэш", "Кэш_телефона", "jpg")
-                            with open(dest, "wb") as wf:
+                            with open_new_binary_nofollow(dest) as wf:
                                 wf.write(payload)
                             seen.add(fp)
                             extracted_bytes += len(payload)
@@ -247,7 +310,8 @@ def extract_thumbdata_jpegs(app, thumb_path: str, out_dir: str, seen: set, gio_c
                 if len(overlap) > max_overlap:
                     overlap = overlap[-max_overlap:]
     except OSError:
-        pass
+        if io_state is not None:
+            io_state["err"] = True
     finally:
         if local_tmp:
             try:
@@ -285,32 +349,28 @@ def process_phone_file(
     # IMPORTANT: NEVER call os.path.islink() / os.stat() on Linux GVFS MTP mounts
     # because FUSE lstat() blocks indefinitely in kernel `fuse_chan_send` when MTP wedges!
     is_gvfs_src = bool(gio_ctx is not None and gio_ctx.get("bin") and "/gvfs/" in fpath.lower())
+    fsize = pre_size
     if not is_gvfs_src:
         try:
-            if os.path.islink(fpath):
+            st = os.lstat(fpath)
+            if not stat.S_ISREG(st.st_mode):
                 return 0
-        except OSError:
-            pass
-
-    fsize = pre_size
-    if fsize is None:
-        if is_gvfs_src:
-            if io_state is not None:
-                io_state["err"] = True
-            return 0
-        try:
-            st = os.stat(fpath)
-            fsize = st.st_size
+            if fsize is None:
+                fsize = st.st_size
             if pre_mtime is None:
                 pre_mtime = st.st_mtime
         except OSError:
             if io_state is not None:
                 io_state["err"] = True
             return 0
+    elif fsize is None:
+        if io_state is not None:
+            io_state["err"] = True
+        return 0
 
     low_name = fname.lower()
     if "thumbdata" in low_name and "Фото" in want_cats and fsize >= 4096:
-        return extract_thumbdata_jpegs(app, fpath, out_dir, seen, gio_ctx=gio_ctx)
+        return extract_thumbdata_jpegs(app, fpath, out_dir, seen, gio_ctx=gio_ctx, pre_size=fsize, io_state=io_state)
 
     is_trashed = low_name.startswith(".trashed-")
     if fsize < (2048 if is_trashed else 4096):
@@ -338,6 +398,8 @@ def process_phone_file(
             return 0
         if not app.check_dest_free_space(out_dir, fsize):
             app.stop_flag.set()
+            if io_state is not None:
+                io_state["stopped"] = True
             return 0
         gio_ctx["seq"] = gio_ctx.get("seq", 0) + 1
         tmp_ext = ext if ext else ".tmp"
@@ -361,10 +423,12 @@ def process_phone_file(
                 pre_mtime=pre_mtime,
                 gio_ctx=None,
                 progress_cb=None,
-                io_state=None,
+                io_state=io_state,
             )
         else:
             if g_err == "stopped":
+                if io_state is not None:
+                    io_state["stopped"] = True
                 return 0
             gio_ctx["consec_fail"] = gio_ctx.get("consec_fail", 0) + 1
             # Mark I/O error & NEVER fall through to blocking FUSE open()!
@@ -440,6 +504,8 @@ def process_phone_file(
 
         if not app.check_dest_free_space(out_dir, fsize):
             app.stop_flag.set()
+            if io_state is not None:
+                io_state["stopped"] = True
             if tf is not None:
                 try:
                     tf.close()
@@ -482,7 +548,7 @@ def process_phone_file(
         last_cb = t0
         written = 0
         try:
-            with open(dest, "wb", buffering=1024 * 1024) as wf:
+            with open_new_binary_nofollow(dest) as wf:
                 wf.write(sample)
                 written += len(sample)
                 while not app.stop_flag.is_set():
@@ -516,6 +582,8 @@ def process_phone_file(
                     os.remove(dest)
             except OSError:
                 pass
+            if io_state is not None:
+                io_state["stopped"] = True
             return 0
 
         # Add to seen ONLY AFTER file is completely & cleanly written!
@@ -565,7 +633,7 @@ def _parse_gio_list_output(stdout: str, cur_path: str, rel_for_filter: str, allo
         if len(parts) < 3:
             continue
         nm = parts[0]
-        if not nm:
+        if not nm or nm in (".", "..") or "/" in nm or "\\" in nm or "\x00" in nm:
             continue
         ftype = parts[2].strip()
         full_p = os.path.join(cur_path, nm)
@@ -597,7 +665,7 @@ def _parse_gio_list_output(stdout: str, cur_path: str, rel_for_filter: str, allo
     return dirs_out, files_out
 
 
-def run_phone_worker(app, src: dict, out_dir: str, want_cats: set, resume_cp=None):
+def run_phone_worker(app, src: dict, out_dir: str, want_cats: set, resume_cp=None, zones_snap=None):
     """Blazing-fast Linux MTP (GVFS / kio-fuse) and local Android/iPhone backup worker."""
     phone_dir = src["device"]
     scanned = 0
@@ -655,6 +723,7 @@ def run_phone_worker(app, src: dict, out_dir: str, want_cats: set, resume_cp=Non
             finally:
                 conn.close()
             total = max(1, len(rows))
+            phone_real = os.path.realpath(phone_dir)
             for idx, (fid, domain, rel) in enumerate(rows):
                 if app.stop_flag.is_set():
                     break
@@ -662,21 +731,37 @@ def run_phone_worker(app, src: dict, out_dir: str, want_cats: set, resume_cp=Non
                     time.sleep(0.2)
                 if not fid or not rel:
                     continue
-                blob = os.path.join(phone_dir, fid[:2], fid)
-                if not os.path.isfile(blob):
+                fid_s = str(fid).strip()
+                if not re.fullmatch(r"[0-9a-fA-F]{40}", fid_s):
                     continue
-                fname = os.path.basename(rel)
+                blob = os.path.join(phone_dir, fid_s[:2], fid_s)
+                if not _is_contained_in(phone_real, blob) or not os.path.isfile(blob):
+                    continue
+                fname = os.path.basename(str(rel).replace("\\", "/"))
+                if not fname:
+                    continue
+                try:
+                    b_sz = os.path.getsize(blob)
+                except OSError:
+                    continue
+                clean_low = strip_trashed_prefix(fname.lower())
+                if (clean_low, b_sz) in existing_ns:
+                    continue
                 rel_dir = f"{domain}/{os.path.dirname(rel)}" if domain else os.path.dirname(rel)
-                scanned += process_phone_file(app, blob, fname, out_dir, want_cats, seen, move_file=False, rel_path=rel_dir)
+                got_b = process_phone_file(app, blob, fname, out_dir, want_cats, seen, move_file=False, rel_path=rel_dir, pre_size=b_sz)
+                scanned += got_b
+                if got_b > 0:
+                    existing_ns.add((clean_low, got_b))
                 if idx % 120 == 0:
+                    _, f_cnt, _, _ = app.get_metrics_snapshot()
                     app.post_progress(
                         5.0 + (idx / total) * 90.0,
-                        f"Копия iPhone: {idx}/{total} · найдено: {app.found_count}",
+                        f"Копия iPhone: {idx}/{total} · найдено: {f_cnt}",
                     )
             completed_cleanly = not app.stop_flag.is_set()
         else:
             allowed_exts = _allowed_exts_for_cats(want_cats)
-            zones = app.get_phone_zones()
+            zones = dict(zones_snap) if isinstance(zones_snap, dict) else app.get_phone_zones()
             is_mtp_mount = any(
                 tok in phone_dir.lower() for tok in ("/gvfs/", "mtp:", "gphoto2:", "kio-fuse-")
             )
@@ -1013,12 +1098,17 @@ def run_phone_worker(app, src: dict, out_dir: str, want_cats: set, resume_cp=Non
                         force_kill_process(proc)
 
                 try:
+                    if total_batch_bytes > 0 and not app.check_dest_free_space(out_dir, total_batch_bytes):
+                        app.stop_flag.set()
+                        return 0, []
+                    batch_killed = False
                     cmd = [gio_ctx["bin"], "copy", "--", *[it[1] for it in batch_items], batch_dir]
                     proc = subprocess.Popen(
                         cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=gio_ctx.get("env")
                     )
                     while True:
                         if app.stop_flag.is_set():
+                            batch_killed = True
                             _kill_proc()
                             return 0, []
                         if app.pause_event.is_set():
@@ -1031,6 +1121,7 @@ def run_phone_worker(app, src: dict, out_dir: str, want_cats: set, resume_cp=Non
                             while app.pause_event.is_set() and not app.stop_flag.is_set():
                                 time.sleep(0.2)
                             if app.stop_flag.is_set():
+                                batch_killed = True
                                 _kill_proc()
                                 return 0, []
                             if is_paused_child and hasattr(signal, "SIGCONT"):
@@ -1051,6 +1142,7 @@ def run_phone_worker(app, src: dict, out_dir: str, want_cats: set, resume_cp=Non
                                 last_bytes = cur_b
                                 last_grow_ts = now_t
                             if (now_t - last_grow_ts) >= (22.0 if last_bytes == 0 else 35.0):
+                                batch_killed = True
                                 _kill_proc()
                                 break
                             if (now_t - last_cb) >= 0.30 and total_batch_bytes > 0:
@@ -1062,26 +1154,45 @@ def run_phone_worker(app, src: dict, out_dir: str, want_cats: set, resume_cp=Non
                                     cur_b / max(0.05, now_t - t0),
                                 )
 
+                    batch_rc = proc.returncode if proc is not None else -1
+                    batch_clean = (not batch_killed) and (batch_rc == 0)
                     for item in batch_items:
                         fn, fpath, sz_est, mt_est, is_spec = item
+                        if not fn or fn in (".", "..") or "/" in fn or "\\" in fn or "\x00" in fn:
+                            continue
                         staged = os.path.join(batch_dir, fn)
-                        if os.path.isfile(staged) and os.path.getsize(staged) >= 2048:
-                            actual_sz = os.path.getsize(staged)
-                            got = process_phone_file(
-                                app, staged, fn, out_dir, want_cats, seen,
-                                move_file=True, rel_path=rel_path,
-                                pre_size=actual_sz, pre_mtime=mt_est, gio_ctx=None,
-                            )
-                            rel_low = rel_path.lower()
-                            item_key_low = f"{rel_low}/{fn.lower()}" if rel_low else fn.lower()
-                            done_files.add(item_key_low)
-                            if got > 0:
-                                existing_ns.add((strip_trashed_prefix(fn.lower()), got))
-                            copied_cnt += 1
-                            nonlocal scanned
-                            scanned += got
-                        else:
+                        if not _is_contained_in(batch_dir, staged) or not os.path.isfile(staged):
                             failed.append(item)
+                            continue
+                        try:
+                            actual_sz = os.path.getsize(staged)
+                        except OSError:
+                            failed.append(item)
+                            continue
+                        # Never accept truncated files if `gio copy` stalled or exited non-zero!
+                        if actual_sz < 2048 or (not batch_clean and (sz_est is None or sz_est <= 0 or actual_sz != sz_est)):
+                            failed.append(item)
+                            continue
+                        b_io = {"err": False, "stopped": False}
+                        got = process_phone_file(
+                            app, staged, fn, out_dir, want_cats, seen,
+                            move_file=True, rel_path=rel_path,
+                            pre_size=actual_sz, pre_mtime=mt_est, gio_ctx=None,
+                            io_state=b_io,
+                        )
+                        if b_io.get("stopped") or app.stop_flag.is_set():
+                            break
+                        if b_io.get("err"):
+                            failed.append(item)
+                            continue
+                        rel_low = rel_path.lower()
+                        item_key_low = f"{rel_low}/{fn.lower()}" if rel_low else fn.lower()
+                        done_files.add(item_key_low)
+                        if got > 0:
+                            existing_ns.add((strip_trashed_prefix(fn.lower()), got))
+                        copied_cnt += 1
+                        nonlocal scanned
+                        scanned += got
                 finally:
                     _kill_proc()
                     shutil.rmtree(batch_dir, ignore_errors=True)
@@ -1196,6 +1307,7 @@ def run_phone_worker(app, src: dict, out_dir: str, want_cats: set, resume_cp=Non
 
                         _post_live(rel_path or fn)
                         io_state["err"] = False
+                        io_state["stopped"] = False
                         got = process_phone_file(
                             app,
                             fpath,
@@ -1211,6 +1323,8 @@ def run_phone_worker(app, src: dict, out_dir: str, want_cats: set, resume_cp=Non
                             progress_cb=_post_file_progress,
                             io_state=io_state,
                         )
+                        if io_state.get("stopped") or app.stop_flag.is_set():
+                            return False
                         if io_state["err"]:
                             blocked_items.add(item_key_low)
                             cp_writer.maybe_save(_build_phone_cp)
@@ -1559,7 +1673,7 @@ def _stage_total_bytes_fast(stage_root: str) -> int:
     return total
 
 
-def run_win_mtp_worker(app, src: dict, out_dir: str, want_cats: set, resume_cp=None):
+def run_win_mtp_worker(app, src: dict, out_dir: str, want_cats: set, resume_cp=None, zones_snap=None):
     """Clean Windows WPD (primary) + PowerShell Shell.Application (fallback) supervisor.
 
     Fixes v8.0.7 bottlenecks:
@@ -1617,7 +1731,7 @@ def run_win_mtp_worker(app, src: dict, out_dir: str, want_cats: set, resume_cp=N
         }
 
     allowed_exts = _allowed_exts_for_cats(want_cats)
-    zones = app.get_phone_zones()
+    zones = dict(zones_snap) if isinstance(zones_snap, dict) else app.get_phone_zones()
     wpd_stalls = 0
     wpd_reconnects = 0
     wpd_rotations = 0
@@ -1716,18 +1830,20 @@ def run_win_mtp_worker(app, src: dict, out_dir: str, want_cats: set, resume_cp=N
                     fsize_est = int(ev.get("size") or 0)
                     if tmp_p == active_tmp_path:
                         active_tmp_path = ""
-                    if tmp_p and os.path.isfile(tmp_p):
+                    if tmp_p and _is_contained_in(run_stage, tmp_p) and os.path.isfile(tmp_p):
+                        w_io = {"err": False, "stopped": False}
                         got = process_phone_file(
-                            app, tmp_p, nm, out_dir, want_cats, seen, move_file=True, rel_path=rel_p
+                            app, tmp_p, nm, out_dir, want_cats, seen, move_file=True, rel_path=rel_p, io_state=w_io
                         )
-                        scanned += got
-                        wpd_files_processed += 1
-                        key_full = f"{rel_p}/{nm}" if rel_p else nm
-                        completed_files.add(key_full)
-                        if got > 0:
-                            existing_ns.add((strip_trashed_prefix(nm.lower()), got))
-                        elif fsize_est > 0:
-                            existing_ns.add((strip_trashed_prefix(nm.lower()), fsize_est))
+                        if not (w_io.get("stopped") or app.stop_flag.is_set()):
+                            scanned += got
+                            wpd_files_processed += 1
+                            key_full = f"{rel_p}/{nm}" if rel_p else nm
+                            completed_files.add(key_full)
+                            if got > 0:
+                                existing_ns.add((strip_trashed_prefix(nm.lower()), got))
+                            elif fsize_est > 0:
+                                existing_ns.add((strip_trashed_prefix(nm.lower()), fsize_est))
                         try:
                             if os.path.exists(tmp_p):
                                 os.remove(tmp_p)
@@ -1765,16 +1881,7 @@ def run_win_mtp_worker(app, src: dict, out_dir: str, want_cats: set, resume_cp=N
 
             def _drain_events():
                 nonlocal ev_pos
-                new_lines = []
-                try:
-                    with open(events_file, "r", encoding="utf-8", errors="replace") as ef:
-                        ef.seek(ev_pos)
-                        chunk = ef.read()
-                        ev_pos = ef.tell()
-                    if chunk:
-                        new_lines = [ln.strip() for ln in chunk.splitlines() if ln.strip()]
-                except OSError:
-                    pass
+                ev_pos, new_lines = _read_jsonl_complete_lines(events_file, ev_pos)
                 for ln in new_lines:
                     try:
                         _handle_wpd_event(json.loads(ln))
@@ -1782,6 +1889,7 @@ def run_win_mtp_worker(app, src: dict, out_dir: str, want_cats: set, resume_cp=N
                         continue
                 return bool(new_lines)
 
+            was_paused = False
             try:
                 while True:
                     if app.stop_flag.is_set():
@@ -1793,19 +1901,31 @@ def run_win_mtp_worker(app, src: dict, out_dir: str, want_cats: set, resume_cp=N
                         break
 
                     if app.pause_event.is_set():
+                        was_paused = True
                         if not os.path.exists(pause_file):
                             try:
                                 open(pause_file, "w").close()
                             except OSError:
                                 pass
-                    elif os.path.exists(pause_file):
-                        try:
-                            os.remove(pause_file)
-                        except OSError:
-                            pass
+                    else:
+                        if os.path.exists(pause_file):
+                            try:
+                                os.remove(pause_file)
+                            except OSError:
+                                pass
+                        if was_paused:
+                            was_paused = False
+                            now_res = time.monotonic()
+                            last_event_ts = now_res
+                            active_last_grow_ts = now_res
 
                     had_events = _drain_events()
                     if run_result:
+                        if run_result in ("WPD_DONE", "WPD_ROTATE"):
+                            try:
+                                proc.wait(timeout=0.8)
+                            except Exception:
+                                pass
                         break
 
                     if proc.poll() is not None:
@@ -1815,7 +1935,7 @@ def run_win_mtp_worker(app, src: dict, out_dir: str, want_cats: set, resume_cp=N
                     # Watchdog for stalled file transfer or hung directory listing
                     now = time.monotonic()
                     if not app.pause_event.is_set():
-                        if active_tmp_path:
+                        if active_tmp_path and _is_contained_in(run_stage, active_tmp_path):
                             cur_b = 0
                             try:
                                 if os.path.exists(active_tmp_path):
@@ -1985,40 +2105,33 @@ Emit @{t='PS_DONE'}
 """
                 with open(ps_file, "w", encoding="utf-8-sig") as pf:
                     pf.write(ps_code)
-                proc = spawn_windows_mtp_powershell(ps_file)
+                proc = spawn_windows_mtp_powershell(ps_file, ps_cfg)
                 ev_pos = 0
                 ps_done = False
 
                 def _drain_ps():
                     nonlocal ev_pos, scanned, ps_done, wpd_files_processed, wpd_dirs_done
-                    try:
-                        with open(ps_ev, "r", encoding="utf-8", errors="replace") as ef:
-                            ef.seek(ev_pos)
-                            chunk = ef.read()
-                            ev_pos = ef.tell()
-                    except OSError:
-                        return
-                    for ln in chunk.splitlines():
-                        ln = ln.strip()
-                        if not ln:
-                            continue
+                    ev_pos, new_lines = _read_jsonl_complete_lines(ps_ev, ev_pos)
+                    for ln in new_lines:
                         try:
                             ev = json.loads(ln)
                         except Exception:
                             continue
                         t = ev.get("t")
                         if t == "FILE":
-                            tmp_p = ev.get("tmp") or ""
-                            rel_p = ev.get("rel") or ""
-                            nm = ev.get("name") or ""
-                            slot = ev.get("slot") or ""
-                            if tmp_p and os.path.isfile(tmp_p):
-                                got = process_phone_file(app, tmp_p, nm, out_dir, want_cats, seen, move_file=True, rel_path=rel_p)
-                                scanned += got
-                                wpd_files_processed += 1
-                                completed_files.add(f"{rel_p}/{nm}" if rel_p else nm)
-                                cp_writer.maybe_save(_build_win_cp)
-                            if slot:
+                            tmp_p = str(ev.get("tmp") or "")
+                            rel_p = str(ev.get("rel") or "")
+                            nm = str(ev.get("name") or "")
+                            slot = str(ev.get("slot") or "")
+                            if tmp_p and _is_contained_in(ps_stage, tmp_p) and os.path.isfile(tmp_p):
+                                ps_io = {"err": False, "stopped": False}
+                                got = process_phone_file(app, tmp_p, nm, out_dir, want_cats, seen, move_file=True, rel_path=rel_p, io_state=ps_io)
+                                if not (ps_io.get("stopped") or app.stop_flag.is_set()):
+                                    scanned += got
+                                    wpd_files_processed += 1
+                                    completed_files.add(f"{rel_p}/{nm}" if rel_p else nm)
+                                    cp_writer.maybe_save(_build_win_cp)
+                            if slot and _is_contained_in(ps_stage, slot):
                                 shutil.rmtree(slot, ignore_errors=True)
                         elif t == "DONE_DIR":
                             if ev.get("rel"):
@@ -2029,7 +2142,8 @@ Emit @{t='PS_DONE'}
                             if ev.get("key"):
                                 blocked_items.add(ev["key"])
                         elif t == "DIR":
-                            app.post_progress(_wpd_pct(), f"MTP: {str(ev.get('rel') or '')[-42:]} · сохранено: {app.found_count}")
+                            _, f_cnt, _, _ = app.get_metrics_snapshot()
+                            app.post_progress(_wpd_pct(), f"MTP: {str(ev.get('rel') or '')[-42:]} · сохранено: {f_cnt}")
                         elif t == "PS_DONE":
                             ps_done = True
 

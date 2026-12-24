@@ -2,7 +2,7 @@
 
 import re
 
-VERSION = "8.2.0"
+VERSION = "8.2.1"
 OFFLINE_ONLY = True
 
 SECTOR_SIZE = 512

@@ -4,6 +4,79 @@ import ctypes
 import os
 import subprocess
 import sys
+import tempfile
+
+
+def get_win_system_exe(rel_path: str) -> str:
+    """Resolve an immutable executable path inside Windows System32 via GetSystemDirectoryW.
+
+    Avoids user-mutable %SystemRoot% and prevents CWD/PATH binary planting under Admin.
+    """
+    if not sys.platform.startswith("win"):
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(512)
+        n = ctypes.windll.kernel32.GetSystemDirectoryW(buf, len(buf))
+        if n and n < len(buf):
+            sys32 = buf.value
+            cand = os.path.normpath(os.path.join(sys32, rel_path))
+            if os.path.isfile(cand):
+                return cand
+    except Exception:
+        pass
+    return ""
+
+
+def get_effective_user_home() -> str:
+    """Return the real desktop user's home directory even when launched via sudo on Linux/macOS."""
+    if not sys.platform.startswith("win"):
+        sudo_user = os.environ.get("SUDO_USER", "").strip()
+        if sudo_user and sudo_user != "root":
+            try:
+                import pwd
+                pw_dir = pwd.getpwnam(sudo_user).pw_dir
+                if pw_dir and os.path.isdir(pw_dir):
+                    return pw_dir
+            except Exception:
+                pass
+    return os.path.expanduser("~")
+
+
+def atomic_write_text(path: str, content: str, encoding: str = "utf-8"):
+    """Atomically write a text file in the same directory without following symlinks."""
+    parent = os.path.dirname(os.path.abspath(path)) or "."
+    os.makedirs(parent, exist_ok=True)
+    tmp_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding=encoding,
+            dir=parent,
+            prefix=".lazarus_tmp_",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = tf.name
+            tf.write(content)
+        os.replace(tmp_path, path)
+        tmp_path = ""
+    finally:
+        if tmp_path:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def open_new_binary_nofollow(path: str):
+    """Create and open a brand-new binary file without following symlinks."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    fd = os.open(path, flags, 0o644)
+    return os.fdopen(fd, "wb")
 
 
 def clean_linux_subproc_env():
@@ -126,6 +199,9 @@ def win_soft_reset_wpd_device(mtp_name: str) -> bool:
         "}; "
         "exit 0"
     )
+    ps_exe = get_win_system_exe(r"WindowsPowerShell\v1.0\powershell.exe")
+    if not ps_exe:
+        return False
     try:
         si = subprocess.STARTUPINFO()
         si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
@@ -133,7 +209,7 @@ def win_soft_reset_wpd_device(mtp_name: str) -> bool:
         env = dict(os.environ)
         env["LAZARUS_MTP_TARGET"] = target
         res = subprocess.run(
-            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_cmd],
+            [ps_exe, "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_cmd],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -177,9 +253,10 @@ def force_kill_process(proc):
         pass
     if sys.platform.startswith("win"):
         pid = getattr(proc, "pid", None)
-        if pid:
+        taskkill_exe = get_win_system_exe("taskkill.exe")
+        if pid and taskkill_exe:
             try:
-                run_hidden_subprocess(["taskkill", "/F", "/T", "/PID", str(pid)], timeout=4)
+                run_hidden_subprocess([taskkill_exe, "/F", "/T", "/PID", str(pid)], timeout=4)
             except Exception:
                 pass
     try:
@@ -266,14 +343,56 @@ def is_same_storage(out_dir: str, src_mount: str) -> bool:
         return False
 
 
-def pick_safe_default_output_dir(avoid_mount: str = "") -> str:
-    """Pick a default recovery output folder on a DIFFERENT drive from avoid_mount."""
-    home_default = os.path.join(os.path.expanduser("~"), "Lazarus_Recovered")
+def _collect_source_mounts(src: dict) -> list:
+    mounts = []
+    if not isinstance(src, dict):
+        return mounts
+    m = src.get("mount")
+    if m:
+        mounts.append(m)
+    for item in src.get("mounts") or ():
+        if item and item not in mounts:
+            mounts.append(item)
+    return mounts
+
+
+def is_same_or_nested_storage(out_dir: str, src: dict) -> bool:
+    """Return True if writing recovered files to out_dir would overwrite or nest inside src."""
+    if not out_dir or not isinstance(src, dict):
+        return False
+    kind = src.get("kind", "")
+    mounts = _collect_source_mounts(src)
+    if kind == "disk":
+        return any(is_same_storage(out_dir, m) for m in mounts)
+    if kind == "phone":
+        # Prevent writing recovered files inside a local source folder / backup directory
+        out_real = os.path.realpath(os.path.abspath(out_dir))
+        for m in mounts:
+            if not m or "/gvfs/" in m.lower():
+                continue
+            src_real = os.path.realpath(os.path.abspath(m))
+            try:
+                if os.path.commonpath([src_real, out_real]) == src_real:
+                    return True
+            except ValueError:
+                pass
+    return False
+
+
+def pick_safe_default_output_dir(avoid_mount="") -> str:
+    """Pick a default recovery output folder on a DIFFERENT drive from avoid_mount(s)."""
+    avoid_list = (
+        [m for m in avoid_mount if m]
+        if isinstance(avoid_mount, (list, tuple, set))
+        else ([avoid_mount] if avoid_mount else [])
+    )
+    home_default = os.path.join(get_effective_user_home(), "Lazarus_Recovered")
 
     if sys.platform.startswith("win"):
-        avoid_letter = ""
-        if avoid_mount and len(avoid_mount) >= 2 and avoid_mount[1] == ":":
-            avoid_letter = avoid_mount[0].upper()
+        avoid_letters = set()
+        for am in avoid_list:
+            if am and len(am) >= 2 and am[1] == ":":
+                avoid_letters.add(am[0].upper())
         try:
             kernel32 = ctypes.windll.kernel32
             bitmask = kernel32.GetLogicalDrives()
@@ -283,7 +402,7 @@ def pick_safe_default_output_dir(avoid_mount: str = "") -> str:
                 if not (bitmask & (1 << i)):
                     continue
                 letter = chr(ord("A") + i)
-                if letter == avoid_letter:
+                if letter in avoid_letters:
                     continue
                 root_path = f"{letter}:\\"
                 if kernel32.GetDriveTypeW(root_path) not in (2, 3):
@@ -293,9 +412,9 @@ def pick_safe_default_output_dir(avoid_mount: str = "") -> str:
                     if free_b.value > best_free:
                         best_free = free_b.value
                         best_letter = letter
-            if avoid_letter:
+            if avoid_letters:
                 home_letter = os.path.splitdrive(os.path.abspath(home_default))[0][:1].upper()
-                if home_letter != avoid_letter and home_letter:
+                if home_letter and home_letter not in avoid_letters:
                     return home_default
                 if best_letter:
                     return f"{best_letter}:\\Lazarus_Recovered"
@@ -303,8 +422,8 @@ def pick_safe_default_output_dir(avoid_mount: str = "") -> str:
             pass
         return home_default
 
-    # Linux / macOS: if home_default is on a different filesystem from avoid_mount, use it.
-    if not avoid_mount or not is_same_storage(home_default, avoid_mount):
+    # Linux / macOS: if home_default is on a different filesystem from all avoid_mounts, use it.
+    if not avoid_list or not any(is_same_storage(home_default, am) for am in avoid_list):
         return home_default
 
     # Otherwise search mounted external/secondary volumes with maximum free space.
@@ -321,7 +440,7 @@ def pick_safe_default_output_dir(avoid_mount: str = "") -> str:
                 if not entry.is_dir(follow_symlinks=False):
                     continue
                 p = entry.path
-                if is_same_storage(p, avoid_mount):
+                if any(is_same_storage(p, am) for am in avoid_list):
                     continue
                 if os.access(p, os.W_OK):
                     try:

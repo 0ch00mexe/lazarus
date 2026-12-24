@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Версия релиза (например v8.2.0) — сразу появится в разделе Releases'
+        description: 'Версия релиза (например v8.2.1) — сразу появится в разделе Releases'
         required: true
-        default: 'v8.2.0'
+        default: 'v8.2.1'
         type: string
       include_macos:
         description: 'Собрать также версию для macOS (часто долго ждёт свободный Mac-раннер GitHub)'
@@ -24,8 +24,8 @@ jobs:
   build-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.12'
       - name: Install PyInstaller and pre-generate Windows WPD MTP drivers
@@ -168,7 +168,7 @@ jobs:
             exit 1
           }
           Remove-Item -LiteralPath $wpdStage -Recurse -Force
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: Lazarus_v8_Windows
           path: dist/Lazarus_v8_Windows.exe
@@ -177,8 +177,8 @@ jobs:
   build-linux:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.12'
       - name: Install Tkinter and PyInstaller
@@ -190,7 +190,7 @@ jobs:
         run: python3 -m unittest discover -s tests -v
       - name: Build Lazarus v8 Linux Binary
         run: pyinstaller --noconfirm --onefile --windowed --paths . --collect-submodules lazarus --name "Lazarus_v8_Linux" desktop/vernifile_v5.py
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: Lazarus_v8_Linux
           path: dist/Lazarus_v8_Linux
@@ -203,8 +203,8 @@ jobs:
     outputs:
       built: ${{ steps.mark_built.outputs.built }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.12'
       - name: Install PyInstaller
@@ -213,7 +213,7 @@ jobs:
         run: |
           pyinstaller --noconfirm --onefile --windowed --icon .github/assets/lazarus-logo.icns --paths . --collect-submodules lazarus --name "Lazarus_v8_macOS" desktop/vernifile_v5.py
           cd dist && zip -r Lazarus_v8_macOS.zip Lazarus_v8_macOS.app
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: Lazarus_v8_macOS
           path: dist/Lazarus_v8_macOS.zip
@@ -227,16 +227,21 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: Lazarus_v8_Windows
           path: release-artifacts
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: Lazarus_v8_Linux
           path: release-artifacts
+      - name: Generate SHA-256 checksums (Windows & Linux)
+        run: |
+          cd release-artifacts
+          sha256sum Lazarus_v8_Windows.exe Lazarus_v8_Linux > SHA256SUMS.txt
+          cat SHA256SUMS.txt
       - name: Publish Windows & Linux to GitHub Release immediately
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           tag_name: ${{ inputs.release_tag || github.ref_name }}
           name: Лазарь ${{ inputs.release_tag || github.ref_name }}
@@ -245,6 +250,7 @@ jobs:
           files: |
             release-artifacts/Lazarus_v8_Windows.exe
             release-artifacts/Lazarus_v8_Linux
+            release-artifacts/SHA256SUMS.txt
 
   publish-macos:
     needs: [publish-windows-linux, build-macos]
@@ -253,14 +259,28 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: Lazarus_v8_Windows
+          path: release-artifacts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: Lazarus_v8_Linux
+          path: release-artifacts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: Lazarus_v8_macOS
           path: release-artifacts
+      - name: Update SHA-256 checksums with macOS
+        run: |
+          cd release-artifacts
+          sha256sum Lazarus_v8_Windows.exe Lazarus_v8_Linux Lazarus_v8_macOS.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
       - name: Attach macOS build to the same GitHub Release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           tag_name: ${{ inputs.release_tag || github.ref_name }}
           name: Лазарь ${{ inputs.release_tag || github.ref_name }}
           files: |
             release-artifacts/Lazarus_v8_macOS.zip
+            release-artifacts/SHA256SUMS.txt

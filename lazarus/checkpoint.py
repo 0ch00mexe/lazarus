@@ -2,6 +2,7 @@
 
 import json
 import os
+import tempfile
 import threading
 import time
 
@@ -9,18 +10,33 @@ from .constants import CHECKPOINT_FILENAME, LEGACY_CHECKPOINT_FILENAMES
 
 
 def save_checkpoint(out_dir: str, payload: dict):
-    """Atomically write compact JSON checkpoint (no indent=2 overhead)."""
+    """Atomically write compact JSON checkpoint without following symlinks."""
     if not out_dir:
         return
+    tmp = ""
     try:
         os.makedirs(out_dir, exist_ok=True)
         cp = os.path.join(out_dir, CHECKPOINT_FILENAME)
-        tmp = cp + f".tmp.{os.getpid()}"
-        with open(tmp, "w", encoding="utf-8") as f:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=out_dir,
+            prefix=".lazarus_cp_",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp = f.name
             json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
         os.replace(tmp, cp)
+        tmp = ""
     except OSError:
         pass
+    finally:
+        if tmp:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
 
 
 def load_disk_checkpoint(out_dir: str, dev: str):
@@ -63,7 +79,7 @@ def load_phone_checkpoint(out_dir: str, kind: str = "", mtp_name: str = "", devi
                 not mtp_name
                 and device
                 and data.get("device")
-                and cp_kind == "phone"
+                and cp_kind in ("phone", "phone_mtp")
                 and os.path.basename(data.get("device", "")) != os.path.basename(device)
             ):
                 continue

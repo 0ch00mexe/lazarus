@@ -82,7 +82,11 @@ class SectorAlignedReader:
             if self._raw_pos != self._pos:
                 self._raw.seek(self._pos)
                 self._raw_pos = self._pos
-            data = self._raw.read(n)
+            try:
+                data = self._raw.read(n)
+            except OSError:
+                self._raw_pos = -1
+                raise
             self._pos += len(data)
             self._raw_pos = self._pos
             return data
@@ -139,7 +143,11 @@ class SectorAlignedReader:
         if self._raw_pos != aligned_start:
             self._raw.seek(aligned_start)
             self._raw_pos = aligned_start
-        raw_buf = self._read_exact_raw(aligned_len)
+        try:
+            raw_buf = self._read_exact_raw(aligned_len)
+        except OSError:
+            self._raw_pos = -1
+            raise
         self._raw_pos = aligned_start + len(raw_buf)
         if not raw_buf or len(raw_buf) <= lead:
             return b""

@@ -15,16 +15,18 @@ from tkinter import filedialog, font as tkfont, messagebox, ttk
 
 from ..checkpoint import clear_checkpoint, load_disk_checkpoint, load_phone_checkpoint
 from ..classify import empty_counts, top_folder_to_metric_bucket
-from ..constants import MIN_FREE_SPACE_BYTES, VERSION
+from ..constants import ALL_KNOWN_EXTS, MIN_FREE_SPACE_BYTES, VERSION
 from ..devices import list_all_sources, list_fast_local_sources
 from ..disk_engine import run_disk_worker
 from ..phone_engine import process_phone_file, run_phone_worker, run_win_mtp_worker
 from ..utils import (
     apply_win_dark_titlebar,
+    atomic_write_text,
     clean_linux_subproc_env,
     format_size,
     get_windows_logical_bitmask,
     is_admin,
+    is_same_or_nested_storage,
     is_same_storage,
     pick_safe_default_output_dir,
     relaunch_as_admin,
@@ -99,8 +101,9 @@ class LazarusApp:
 
         # Cached dir creation + throttled disk space checks
         self._created_dirs = set()
-        self._last_space_check_ts = 0.0
+        self._last_space_check_ts = -10.0
         self._last_free_bytes = 1024 ** 4
+        self._chip_traces = []
 
         # Coalesced UI slots (16 Hz pump — zero queue flooding)
         self._ui_slot_lock = threading.Lock()
@@ -291,9 +294,17 @@ class LazarusApp:
 
     def _toggle_theme(self):
         if self.is_scanning:
-            messagebox.showinfo("Лазарь", "Переключение темы доступно после паузы или остановки.")
+            messagebox.showinfo("Лазарь", "Переключение темы доступно после остановки сканирования.")
             return
         self._unbind_home_wheel()
+        self._rebuild_gen += 1
+        for var, tid in self._chip_traces:
+            try:
+                var.trace_remove("write", tid)
+            except Exception:
+                pass
+        self._chip_traces.clear()
+
         idx = THEME_ORDER.index(self._theme_mode) if self._theme_mode in THEME_ORDER else 0
         next_mode = THEME_ORDER[(idx + 1) % len(THEME_ORDER)]
         was_screen = self._active_screen
@@ -309,6 +320,7 @@ class LazarusApp:
         if hasattr(self, "shell") and self.shell.winfo_exists():
             self.shell.destroy()
 
+        self._filters_open = False
         self._pb_track = None
         self._pb_fill = None
         self._pb_last_w = -1
@@ -393,6 +405,8 @@ class LazarusApp:
         lbl.pack()
 
         def _sync(*_):
+            if not wrap.winfo_exists() or not lbl.winfo_exists():
+                return
             if var.get():
                 wrap.config(bg=self.BORDER_STRONG)
                 lbl.config(bg=self.ACCENT_BG, fg=self.ACCENT_FG, text=f"[x] {text}")
@@ -406,7 +420,8 @@ class LazarusApp:
 
         lbl.bind("<Button-1>", _toggle)
         wrap.bind("<Button-1>", _toggle)
-        var.trace_add("write", _sync)
+        tid = var.trace_add("write", _sync)
+        self._chip_traces.append((var, tid))
         _sync()
         return wrap
 
@@ -901,11 +916,16 @@ class LazarusApp:
         )
         self.ws_title_var.set(title)
 
-        src_mount = src.get("mount", "")
+        all_mounts = []
+        if src.get("mount"):
+            all_mounts.append(src["mount"])
+        for m in src.get("mounts") or ():
+            if m and m not in all_mounts:
+                all_mounts.append(m)
         cur_out = self.out_var.get().strip()
-        if src.get("kind") == "disk" and src_mount:
-            if (not cur_out) or is_same_storage(cur_out, src_mount):
-                self.out_var.set(pick_safe_default_output_dir(avoid_mount=src_mount))
+        if src.get("kind") == "disk" and all_mounts:
+            if (not cur_out) or is_same_or_nested_storage(cur_out, src):
+                self.out_var.set(pick_safe_default_output_dir(avoid_mount=all_mounts))
 
         if src.get("kind") in ("phone", "win_mtp"):
             self.phone_zones_frame.pack(fill=tk.X, pady=(10, 0))
@@ -962,8 +982,13 @@ class LazarusApp:
                     self.root.destroy()
                     return True
         else:
-            bin_name = os.path.basename(sys.executable if getattr(sys, "frozen", False) else sys.argv[0]) or "Lazarus_v8_Linux"
-            messagebox.showwarning(title, f"{detail}\n\nЗапустите с правами root:\nsudo ./{bin_name}")
+            if getattr(sys, "frozen", False):
+                cmd_hint = f"sudo ./{os.path.basename(sys.executable) or 'Lazarus_v8_Linux'}"
+            elif sys.argv and sys.argv[0].endswith("__main__.py"):
+                cmd_hint = "sudo python3 -m lazarus"
+            else:
+                cmd_hint = f"sudo python3 {os.path.basename(sys.argv[0]) if sys.argv else '-m lazarus'}"
+            messagebox.showwarning(title, f"{detail}\n\nЗапустите с правами root:\n{cmd_hint}")
         return False
 
     def _schedule_silent_hotplug_watch(self):
@@ -1085,7 +1110,7 @@ class LazarusApp:
 
     def _wait_close_step(self, step: int):
         wt = self.worker_thread
-        if wt is None or not wt.is_alive() or step >= 25:
+        if wt is None or not wt.is_alive() or step >= 60:
             try:
                 self.root.destroy()
             except Exception:
@@ -1094,20 +1119,32 @@ class LazarusApp:
         self.root.after(100, lambda: self._wait_close_step(step + 1))
 
     def _open_path_in_os(self, target_path: str):
+        abs_path = os.path.abspath(target_path)
+        if not os.path.isdir(abs_path):
+            ext = os.path.splitext(abs_path)[1].lower()
+            if ext not in ALL_KNOWN_EXTS and ext != ".txt":
+                messagebox.showwarning(
+                    "Безопасность",
+                    f"Запуск потенциально исполняемых файлов ({ext or 'без расширения'}) из таблицы отключён.",
+                )
+                return
+            if is_admin():
+                # Avoid launching external media/document viewers with root/Administrator privileges
+                abs_path = os.path.dirname(abs_path) or abs_path
         try:
             if sys.platform.startswith("win"):
-                os.startfile(target_path)
+                os.startfile(abs_path)
             elif sys.platform == "darwin":
-                subprocess.Popen(["open", target_path])
+                subprocess.Popen(["open", "--", abs_path])
             else:
                 subprocess.Popen(
-                    ["xdg-open", target_path],
+                    ["xdg-open", abs_path],
                     env=clean_linux_subproc_env(),
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
         except Exception as exc:
-            messagebox.showerror("Не удалось открыть", f"Ошибка открытия:\n{target_path}\n\n{exc}")
+            messagebox.showerror("Не удалось открыть", f"Ошибка открытия:\n{abs_path}\n\n{exc}")
 
     def _open_selected_tree_file(self, _event=None):
         sel = self.tree.selection()
@@ -1156,7 +1193,7 @@ class LazarusApp:
         rows_to_show = matched[-MAX_TREE_ROWS:]
 
         def _insert_chunk(idx: int):
-            if gen != self._rebuild_gen:
+            if gen != self._rebuild_gen or not self.tree.winfo_exists():
                 return
             end = min(len(rows_to_show), idx + 150)
             for i in range(idx, end):
@@ -1235,11 +1272,11 @@ class LazarusApp:
                 base_no_ext = f"file_{base_no_ext}"
             if base_no_ext:
                 candidate = os.path.join(target_dir, f"{base_no_ext}.{clean_ext}")
-                if not os.path.exists(candidate):
+                if not os.path.lexists(candidate):
                     return candidate
                 for n in range(1, 10000):
                     alt = os.path.join(target_dir, f"{base_no_ext}_{seq + n - 1:04d}.{clean_ext}")
-                    if not os.path.exists(alt):
+                    if not os.path.lexists(alt):
                         return alt
 
         prefix = {
@@ -1249,7 +1286,7 @@ class LazarusApp:
             "Мессенджеры": "msg", "Документы": "doc", "Архивы": "archive", "Аудио": "audio",
         }.get(cat, "file")
         candidate = os.path.join(target_dir, f"{prefix}_{seq:06d}.{clean_ext}")
-        while os.path.exists(candidate):
+        while os.path.lexists(candidate):
             seq += 1
             candidate = os.path.join(target_dir, f"{prefix}_{seq:06d}.{clean_ext}")
         return candidate
@@ -1257,7 +1294,10 @@ class LazarusApp:
     def check_dest_free_space(self, out_dir: str, need_bytes: int) -> bool:
         now = time.monotonic()
         if need_bytes < 50 * 1024 * 1024 and (now - self._last_space_check_ts) < 2.0:
-            return self._last_free_bytes > (need_bytes + MIN_FREE_SPACE_BYTES)
+            ok = self._last_free_bytes > (need_bytes + MIN_FREE_SPACE_BYTES)
+            if ok and need_bytes > 0:
+                self._last_free_bytes = max(0, self._last_free_bytes - need_bytes)
+            return ok
         try:
             free = shutil.disk_usage(out_dir).free
             self._last_free_bytes = free
@@ -1301,8 +1341,7 @@ class LazarusApp:
                     lines.extend(["", f"WPD diag: {wpd_load_err}"])
                 if wpd_last_err:
                     lines.append(f"WPD last: {wpd_last_err}")
-            with open(report_path, "w", encoding="utf-8") as rf:
-                rf.write("\n".join(lines) + "\n")
+            atomic_write_text(report_path, "\n".join(lines) + "\n", encoding="utf-8")
         except OSError:
             pass
 
@@ -1340,11 +1379,11 @@ class LazarusApp:
             messagebox.showwarning("Не выбрана папка", "Выберите папку для сохранения файлов.")
             return
 
-        if src.get("kind") == "disk" and src.get("mount") and is_same_storage(out_dir, src["mount"]):
+        if is_same_or_nested_storage(out_dir, src):
             messagebox.showerror(
-                "Опасно: тот же диск",
-                "Папка сохранения находится на том же диске, с которого идёт восстановление.\n\n"
-                "Запись туда может перезаписать удалённые сектора. Выберите папку на другом диске.",
+                "Опасно: тот же носитель",
+                "Папка сохранения находится на том же диске или внутри исходной папки.\n\n"
+                "Запись туда может перезаписать удалённые данные. Выберите папку на другом диске.",
             )
             return
 
@@ -1363,18 +1402,23 @@ class LazarusApp:
             messagebox.showwarning("Ничего не выбрано", "Отметьте хотя бы один тип файлов в фильтрах.")
             return
 
-        if src.get("kind") in ("phone", "win_mtp") and not any(self.get_phone_zones().values()):
+        zones_snap = self.get_phone_zones()
+        if src.get("kind") in ("phone", "win_mtp") and not any(zones_snap.values()):
             messagebox.showwarning("Зоны телефона", "В фильтрах выберите хотя бы одну зону телефона.")
             return
 
         if src.get("kind") == "disk" and not os.path.isfile(src["device"]) and not is_admin():
-            if self._prompt_admin_elevation(
+            self._prompt_admin_elevation(
                 "Нужны права администратора",
                 "Для прямого чтения секторов диска или флешки требуются права администратора.",
-            ):
-                return
+            )
+            return
 
-        os.makedirs(out_dir, exist_ok=True)
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+        except OSError as exc:
+            messagebox.showerror("Недоступная папка", f"Не удалось создать папку сохранения:\n{out_dir}\n\n{exc}")
+            return
         self._created_dirs.clear()
         self._created_dirs.add(out_dir)
 
@@ -1437,10 +1481,10 @@ class LazarusApp:
         kind = src.get("kind")
         if kind == "win_mtp":
             target_fn = run_win_mtp_worker
-            args = (self, src, out_dir, want_cats, resume_phone_cp)
+            args = (self, src, out_dir, want_cats, resume_phone_cp, zones_snap)
         elif kind == "phone":
             target_fn = run_phone_worker
-            args = (self, src, out_dir, want_cats, resume_phone_cp)
+            args = (self, src, out_dir, want_cats, resume_phone_cp, zones_snap)
         else:
             target_fn = run_disk_worker
             args = (self, src, out_dir, want_cats, start_offset, skip_mft, bool(self.opt_deep.get()), bool(self.opt_partials.get()))

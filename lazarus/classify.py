@@ -8,6 +8,7 @@ import struct
 import threading
 
 from .constants import (
+    ALL_KNOWN_EXTS,
     ARCHIVE_EXTS,
     AUDIO_EXTS,
     DOC_EXTS,
@@ -544,7 +545,7 @@ def scan_existing_recovered(out_dir: str, stop_evt: threading.Event = None, rows
                         bucket = top_folder_to_metric_bucket(rel_top)
                         if bucket and bucket in counts:
                             counts[bucket] += 1
-                        if rows_out is not None and len(rows_out) < 2000:
+                        if rows_out is not None and len(rows_out) < 2000 and ext in ALL_KNOWN_EXTS:
                             rows_out.append(
                                 (entry.path, rel_folder or rel_top or "Файлы", fn, format_size(sz), bucket)
                             )

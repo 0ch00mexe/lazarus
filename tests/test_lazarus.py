@@ -361,5 +361,149 @@ class TestEndToEndEngines(unittest.TestCase):
             self.assertEqual(app.found_count, 0)
 
 
+class TestSecurityAndV821Fixes(unittest.TestCase):
+    def test_is_same_or_nested_storage_whole_disk_and_folder(self):
+        from lazarus.utils import is_same_or_nested_storage
+
+        with tempfile.TemporaryDirectory() as td:
+            sub = os.path.join(td, "Lazarus_Recovered")
+            whole_disk = {"kind": "disk", "device": "/dev/nvme0n1", "mount": "", "mounts": [td]}
+            self.assertTrue(is_same_or_nested_storage(sub, whole_disk))
+
+            local_folder = {"kind": "phone", "device": td, "mount": td}
+            self.assertTrue(is_same_or_nested_storage(sub, local_folder))
+            self.assertTrue(is_same_or_nested_storage(td, local_folder))
+
+    def test_parse_gio_list_rejects_path_traversal(self):
+        sample = (
+            "../escape.jpg\t12000\t(regular)\ttime::modified=1700000000\n"
+            "/etc/passwd.jpg\t12000\t(regular)\ttime::modified=1700000000\n"
+            "sub/nested.jpg\t12000\t(regular)\ttime::modified=1700000000\n"
+            "..\t0\t(directory)\n"
+            "safe_photo.jpg\t12000\t(regular)\ttime::modified=1700000000\n"
+        )
+        dirs, files = _parse_gio_list_output(sample, "/gvfs/phone/DCIM", "dcim", {".jpg"}, filter_files=True)
+        self.assertEqual(dirs, [])
+        self.assertEqual([f[0] for f in files], ["safe_photo.jpg"])
+
+    def test_is_contained_in_rejects_escape_and_symlink(self):
+        from lazarus.phone_engine import _is_contained_in
+
+        with tempfile.TemporaryDirectory() as td:
+            base = os.path.join(td, "stage")
+            outside = os.path.join(td, "outside.jpg")
+            inside = os.path.join(base, "ok.jpg")
+            link = os.path.join(base, "link.jpg")
+            os.makedirs(base, exist_ok=True)
+            open(outside, "wb").close()
+            open(inside, "wb").close()
+            os.symlink(outside, link)
+
+            self.assertTrue(_is_contained_in(base, inside))
+            self.assertFalse(_is_contained_in(base, outside))
+            self.assertFalse(_is_contained_in(base, base))
+            self.assertFalse(_is_contained_in(base, link))
+
+    def test_read_jsonl_complete_lines_handles_torn_utf8(self):
+        from lazarus.phone_engine import _read_jsonl_complete_lines
+
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "events.jsonl")
+            line1 = '{"t":"DIR","rel":"Фото"}\n'.encode("utf-8")
+            line2 = '{"t":"FILE","name":"Снимок.jpg"}\n'.encode("utf-8")
+            # Write line1 + partial first half of a 2-byte Cyrillic char in line2
+            split_at = line2.index("С".encode("utf-8")) + 1
+            with open(p, "wb") as f:
+                f.write(line1 + line2[:split_at])
+            pos, lines = _read_jsonl_complete_lines(p, 0)
+            self.assertEqual(len(lines), 1)
+            self.assertEqual(pos, len(line1))
+            # Now flush remainder of line2
+            with open(p, "ab") as f:
+                f.write(line2[split_at:])
+            pos2, lines2 = _read_jsonl_complete_lines(p, pos)
+            self.assertEqual(len(lines2), 1)
+            self.assertIn("Снимок.jpg", lines2[0])
+            self.assertEqual(pos2, len(line1) + len(line2))
+
+    def test_load_phone_checkpoint_rejects_different_phone_mtp(self):
+        from lazarus.checkpoint import save_checkpoint
+
+        with tempfile.TemporaryDirectory() as td:
+            save_checkpoint(td, {
+                "kind": "phone_mtp",
+                "device": "/run/user/1000/gvfs/mtp:host=PHONE_A",
+                "done_files": ["dcim/a.jpg"],
+            })
+            self.assertIsNotNone(load_phone_checkpoint(td, kind="phone", device="/run/user/1000/gvfs/mtp:host=PHONE_A"))
+            self.assertIsNone(load_phone_checkpoint(td, kind="phone", device="/run/user/1000/gvfs/mtp:host=PHONE_B"))
+
+    def test_carve_isobmff_fingerprint_matches_stage1_dedup(self):
+        from lazarus.carvers import SKIP_DUPLICATE, carve_isobmff_64gb
+        from lazarus.classify import compute_file_fingerprint
+
+        mp4 = _make_valid_mp4(payload_size=20000)
+        fp_stage1 = compute_file_fingerprint(mp4[:65536], len(mp4))
+        with tempfile.TemporaryDirectory() as td:
+            img = os.path.join(td, "disk.img")
+            with open(img, "wb") as f:
+                f.write(mp4)
+            seen = {fp_stage1}
+            with open(img, "rb") as rf:
+                res = carve_isobmff_64gb(
+                    rf, 0, lambda *a: os.path.join(td, "out.mp4"),
+                    threading.Event(), lambda _n: True, seen, want_cats={"Видео"},
+                )
+            self.assertIsNotNone(res)
+            self.assertEqual(res[0], SKIP_DUPLICATE)
+
+    def test_scan_existing_recovered_ignores_executables(self):
+        from lazarus.classify import scan_existing_recovered
+
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "safe.jpg"), "wb") as f:
+                f.write(b"\xff\xd8\xff" + b"\x00" * 1024)
+            with open(os.path.join(td, "payload.exe"), "wb") as f:
+                f.write(b"MZ" + b"\x00" * 1024)
+            with open(os.path.join(td, "run.sh"), "wb") as f:
+                f.write(b"#!/bin/sh\n" + b"#" * 1024)
+            rows = []
+            scan_existing_recovered(td, rows_out=rows)
+            shown_names = [r[2] for r in rows]
+            self.assertIn("safe.jpg", shown_names)
+            self.assertNotIn("payload.exe", shown_names)
+            self.assertNotIn("run.sh", shown_names)
+
+    def test_open_new_binary_nofollow_rejects_dangling_symlink(self):
+        from lazarus.utils import open_new_binary_nofollow
+
+        with tempfile.TemporaryDirectory() as td:
+            target = os.path.join(td, "should_not_exist.txt")
+            link = os.path.join(td, "dangling.jpg")
+            os.symlink(target, link)
+            with self.assertRaises(OSError):
+                open_new_binary_nofollow(link)
+            self.assertFalse(os.path.exists(target))
+
+    def test_offline_only_no_network_imports(self):
+        import ast
+        import pathlib
+
+        banned = {"socket", "http", "requests", "httpx", "aiohttp", "ftplib", "smtplib", "xmlrpc", "webbrowser", "ssl"}
+        root = pathlib.Path(__file__).resolve().parent.parent / "lazarus"
+        for py in root.rglob("*.py"):
+            tree = ast.parse(py.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top = alias.name.split(".")[0]
+                        self.assertNotIn(top, banned, f"Network import {alias.name} in {py}")
+                        self.assertNotEqual(alias.name, "urllib.request", f"urllib.request in {py}")
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    top = node.module.split(".")[0]
+                    self.assertNotIn(top, banned, f"Network import {node.module} in {py}")
+                    self.assertFalse(node.module.startswith("urllib.request"), f"urllib.request in {py}")
+
+
 if __name__ == "__main__":
     unittest.main()

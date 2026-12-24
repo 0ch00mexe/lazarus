@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import stat
 import struct
 import sys
 import time
@@ -30,7 +31,7 @@ from .constants import (
 from .devices import get_source_total_size
 from .io_reader import SectorAlignedReader
 from .ntfs import find_ntfs_partition_offsets, scan_ntfs_deleted_mft
-from .utils import format_eta, format_size
+from .utils import format_eta, format_size, get_effective_user_home, open_new_binary_nofollow
 
 
 def scan_recycle_and_trash(app, mount_dir: str, out_dir: str, want_cats: set, seen: set):
@@ -47,9 +48,10 @@ def scan_recycle_and_trash(app, mount_dir: str, out_dir: str, want_cats: set, se
             except OSError:
                 pass
 
-    # On Linux, also check ~/.local/share/Trash/files when scanning root/home
-    if sys.platform.startswith("linux") and mount_dir in ("/", os.path.expanduser("~"), "/home"):
-        user_trash = os.path.join(os.path.expanduser("~"), ".local", "share", "Trash", "files")
+    # On Linux, also check the real desktop user's ~/.local/share/Trash/files when scanning root/home
+    eff_home = get_effective_user_home()
+    if sys.platform.startswith("linux") and mount_dir in ("/", eff_home, os.path.expanduser("~"), "/home"):
+        user_trash = os.path.join(eff_home, ".local", "share", "Trash", "files")
         if os.path.isdir(user_trash) and user_trash not in candidates:
             candidates.append(user_trash)
 
@@ -72,15 +74,15 @@ def scan_recycle_and_trash(app, mount_dir: str, out_dir: str, want_cats: set, se
                     continue
                 full = os.path.join(r, fn)
                 try:
-                    st = os.stat(full)
-                    if not os.path.isfile(full):
+                    st = os.lstat(full)
+                    if not stat.S_ISREG(st.st_mode):
                         continue
                 except OSError:
                     continue
                 orig_name = fn
                 if fn.startswith("$R"):
                     i_meta = os.path.join(r, "$I" + fn[2:])
-                    if os.path.isfile(i_meta):
+                    if not os.path.islink(i_meta) and os.path.isfile(i_meta):
                         parsed_name, _ = parse_windows_recycle_i_file(i_meta)
                         if parsed_name:
                             orig_name = parsed_name
@@ -153,12 +155,23 @@ def run_disk_worker(
             "counts": counts_snap,
         }
 
+    f = None
     try:
-        # Stage 0: Recycle Bin / Trash
-        if start_offset == 0 and src.get("mount") and not app.stop_flag.is_set():
-            scan_recycle_and_trash(app, src["mount"], out_dir, want_cats, seen_fingerprints)
+        # Stage 0: Recycle Bin / Trash (check primary mount and any child mounts on whole disks)
+        stage0_mounts = []
+        if src.get("mount"):
+            stage0_mounts.append(src["mount"])
+        for m in src.get("mounts") or ():
+            if m and m not in stage0_mounts:
+                stage0_mounts.append(m)
+        if start_offset == 0 and stage0_mounts and not app.stop_flag.is_set():
+            for mnt in stage0_mounts:
+                if app.stop_flag.is_set():
+                    break
+                scan_recycle_and_trash(app, mnt, out_dir, want_cats, seen_fingerprints)
 
-        with SectorAlignedReader(dev, total_size=total_size) as f:
+        f = SectorAlignedReader(dev, total_size=total_size)
+        if True:
             # Stage 1: Native NTFS $MFT
             if not skip_mft and start_offset == 0 and not app.stop_flag.is_set():
                 try:
@@ -292,7 +305,7 @@ def run_disk_worker(
                                 big_buf = f.read(4 * 1024 * 1024)
                                 res = parse_strict_jpeg_buffer(big_buf, 0)
                                 if res == "NEED_MORE" and len(big_buf) == 4 * 1024 * 1024:
-                                    big_buf += f.read(16 * 1024 * 1024)
+                                    big_buf += f.read(MAX_PHOTO_SIZE - len(big_buf))
                                     res = parse_strict_jpeg_buffer(big_buf, 0)
                             if res and res != "NEED_MORE":
                                 end_len, payload, date_dir = res
@@ -302,7 +315,7 @@ def run_disk_worker(
                                         "Фото", "", "jpg", "", payload[:65536], date_dir
                                     )
                                     saved_path = app.make_sorted_path(out_dir, top_f, sub_f, "jpg")
-                                    with open(saved_path, "wb") as wf:
+                                    with open_new_binary_nofollow(saved_path) as wf:
                                         wf.write(payload)
                                     seen_fingerprints.add(fp)
                                     app.record_found(out_dir, saved_path, "JPG", len(payload), bucket)
@@ -320,7 +333,7 @@ def run_disk_worker(
                                             saved_path = app.make_sorted_path(
                                                 out_dir, "Превью и кэш", "Превью_из_битых", "jpg"
                                             )
-                                            with open(saved_path, "wb") as wf:
+                                            with open_new_binary_nofollow(saved_path) as wf:
                                                 wf.write(emb)
                                             seen_fingerprints.add(fp_e)
                                             app.record_found(out_dir, saved_path, "JPG (Превью)", len(emb), "Картинки")
@@ -336,7 +349,7 @@ def run_disk_worker(
                                 big_buf = f.read(4 * 1024 * 1024)
                                 res = parse_strict_png_buffer(big_buf, 0)
                                 if res == "NEED_MORE" and len(big_buf) == 4 * 1024 * 1024:
-                                    big_buf += f.read(min(MAX_PHOTO_SIZE, 20 * 1024 * 1024) - len(big_buf))
+                                    big_buf += f.read(MAX_PHOTO_SIZE - len(big_buf))
                                     res = parse_strict_png_buffer(big_buf, 0)
                             if res and res != "NEED_MORE":
                                 end_len, payload = res
@@ -344,7 +357,7 @@ def run_disk_worker(
                                 if fp not in seen_fingerprints and check_space(len(payload)):
                                     top_f, sub_f, bucket = classify_smart("Фото", "", "png", "", payload[:65536], "")
                                     saved_path = app.make_sorted_path(out_dir, top_f, sub_f, "png")
-                                    with open(saved_path, "wb") as wf:
+                                    with open_new_binary_nofollow(saved_path) as wf:
                                         wf.write(payload)
                                     seen_fingerprints.add(fp)
                                     app.record_found(out_dir, saved_path, "PNG", len(payload), bucket)
@@ -369,7 +382,7 @@ def run_disk_worker(
                                     fp = hashlib.md5(payload[:65536] + str(len(payload)).encode("ascii")).hexdigest()
                                     if fp not in seen_fingerprints and check_space(len(payload)):
                                         saved_path = app.make_sorted_path(out_dir, "Документы", "PDF", "pdf")
-                                        with open(saved_path, "wb") as wf:
+                                        with open_new_binary_nofollow(saved_path) as wf:
                                             wf.write(payload)
                                         seen_fingerprints.add(fp)
                                         app.record_found(out_dir, saved_path, "PDF", len(payload), "Документы")
@@ -393,7 +406,7 @@ def run_disk_worker(
                                             if fp not in seen_fingerprints and check_space(len(payload)):
                                                 sub_z = "Office" if cat_z == "Документы" else ""
                                                 saved_path = app.make_sorted_path(out_dir, cat_z, sub_z, ext_z)
-                                                with open(saved_path, "wb") as wf:
+                                                with open_new_binary_nofollow(saved_path) as wf:
                                                     wf.write(payload)
                                                 seen_fingerprints.add(fp)
                                                 app.record_found(out_dir, saved_path, ext_z.upper(), len(payload), cat_z)
@@ -412,7 +425,7 @@ def run_disk_worker(
                                     fp = hashlib.md5(payload[:65536] + str(len(payload)).encode("ascii")).hexdigest()
                                     if fp not in seen_fingerprints and check_space(len(payload)):
                                         saved_path = app.make_sorted_path(out_dir, "Архивы", "", "7z")
-                                        with open(saved_path, "wb") as wf:
+                                        with open_new_binary_nofollow(saved_path) as wf:
                                             wf.write(payload)
                                         seen_fingerprints.add(fp)
                                         app.record_found(out_dir, saved_path, "7Z", len(payload), "Архивы")
@@ -458,11 +471,15 @@ def run_disk_worker(
                         continue
 
                     bad_sectors_skipped += 1
-                    if consec_errors >= 8 or err_no in (5, 19, 22) or win_err in (21, 55, 1117, 1167, 433):
+                    is_disconnect_err = err_no in (6, 19) or win_err in (21, 55, 1167, 433)
+                    if consec_errors >= 8 or err_no in (5, 6, 19, 22) or win_err in (21, 55, 1117, 1167, 433):
                         skip_step = 32 * 1024 * 1024 if consec_errors < 16 else 128 * 1024 * 1024
                         cur_offset += skip_step
                         if total_size > 0 and cur_offset >= total_size:
-                            completed_cleanly = True
+                            if is_disconnect_err:
+                                stop_reason = "Носитель отключился до завершения · Прогресс сохранён"
+                            else:
+                                completed_cleanly = True
                             break
                         cp_writer.maybe_save(lambda: _build_disk_cp(cur_offset), force=True)
                         app.post_progress(
@@ -476,12 +493,15 @@ def run_disk_worker(
                                 break
                             time.sleep(0.8)
                             try:
-                                f.close()
+                                if f is not None:
+                                    f.close()
+                                    f = None
                                 f = SectorAlignedReader(dev, total_size=total_size)
                                 f.seek(cur_offset)
                                 reopened = True
                                 break
                             except OSError:
+                                f = None
                                 continue
                         if not reopened and consec_errors >= 25:
                             stop_reason = "Носитель отключился из-за ошибок чтения · Прогресс сохранён"
@@ -498,6 +518,11 @@ def run_disk_worker(
     except Exception as exc:
         stop_reason = f"Ошибка сканирования диска: {exc}"
     finally:
+        if f is not None:
+            try:
+                f.close()
+            except Exception:
+                pass
         if not completed_cleanly and scanned > start_offset:
             cp_writer.maybe_save(lambda: _build_disk_cp(scanned), force=True)
         elif completed_cleanly:

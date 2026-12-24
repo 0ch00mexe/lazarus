@@ -11,7 +11,7 @@ import subprocess
 import sys
 import threading
 
-from .utils import clean_linux_subproc_env, format_size, run_hidden_subprocess
+from .utils import clean_linux_subproc_env, format_size, get_win_system_exe, run_hidden_subprocess
 
 _LINUX_SKIP_BLOCK_PREFIXES = ("loop", "zram", "sr", "fd", "ram", "dm-")
 
@@ -214,7 +214,7 @@ def _probe_linux_mtp_dirs_raw():
                     # Auto-mount the connected MTP volume so user never has to open a file manager!
                     try:
                         mres = subprocess.run(
-                            [gio_bin, "mount", v["uri"]],
+                            [gio_bin, "mount", "--", v["uri"]],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             timeout=5, env=clean_env,
                         )
@@ -299,12 +299,20 @@ def _list_win_logical_volumes():
 def _list_win_physical_drives():
     usb_items = []
     disk_items = []
+    ps_exe = get_win_system_exe(r"WindowsPowerShell\v1.0\powershell.exe")
+    if not ps_exe:
+        return usb_items, disk_items
     try:
+        ps_cmd = (
+            "Get-CimInstance Win32_DiskDrive | ForEach-Object { "
+            "$idx=$_.Index; "
+            "$mnts=@(Get-Partition -DiskNumber $idx -ErrorAction SilentlyContinue | "
+            "Where-Object { $_.DriveLetter } | ForEach-Object { \"$($_.DriveLetter):\\\" }); "
+            "[PSCustomObject]@{Index=$idx;Model=$_.Model;Size=$_.Size;InterfaceType=$_.InterfaceType;MediaType=$_.MediaType;Mounts=$mnts} "
+            "} | ConvertTo-Json -Compress"
+        )
         ps = run_hidden_subprocess(
-            [
-                "powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
-                "Get-CimInstance Win32_DiskDrive | Select-Object Index,Model,Size,InterfaceType,MediaType | ConvertTo-Json",
-            ],
+            [ps_exe, "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_cmd],
             timeout=5,
         )
         if ps.returncode == 0 and ps.stdout.strip():
@@ -319,6 +327,10 @@ def _list_win_physical_drives():
                 model = (d.get("Model") or "Накопитель").strip()
                 iface = (d.get("InterfaceType") or "").upper()
                 mtype = (d.get("MediaType") or "").lower()
+                raw_mnts = d.get("Mounts") or []
+                if isinstance(raw_mnts, str):
+                    raw_mnts = [raw_mnts]
+                mounts = [m for m in raw_mnts if isinstance(m, str) and m.strip()]
                 is_usb = (iface == "USB") or ("removable" in mtype)
                 is_ssd = ("ssd" in model.lower()) or ("nvme" in model.lower()) or ("solid" in mtype)
                 tag = (
@@ -331,6 +343,7 @@ def _list_win_physical_drives():
                     "label": f"{tag} #{idx}: {model} ({format_size(size_val)})",
                     "device": f"\\\\.\\PhysicalDrive{idx}",
                     "mount": "",
+                    "mounts": mounts,
                     "size": size_val,
                     "fs": "",
                     "is_usb": is_usb,
@@ -391,9 +404,12 @@ def find_windows_mtp_devices(allow_ps_fallback: bool = True):
         "}; "
         "if($out.Count -gt 0){ $out | ConvertTo-Json -Compress }"
     )
+    ps_exe = get_win_system_exe(r"WindowsPowerShell\v1.0\powershell.exe")
+    if not ps_exe:
+        return []
     try:
         res = run_hidden_subprocess(
-            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script],
+            [ps_exe, "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps_script],
             timeout=5,
         )
         if res.returncode == 0 and res.stdout.strip():
@@ -424,7 +440,7 @@ def list_fast_local_sources():
 
 
 def _list_macos_sources():
-    """Single-call macOS disk enumeration via `diskutil list -plist` (replaces N+1 loop)."""
+    """Single-call macOS disk enumeration via `diskutil list -plist` including partitions/APFS."""
     usb_items = []
     disk_items = []
     try:
@@ -436,10 +452,17 @@ def _list_macos_sources():
             dev_id = entry.get("DeviceIdentifier")
             if not dev_id:
                 continue
+            children = list(entry.get("Partitions") or []) + list(entry.get("APFSVolumes") or [])
+            child_mounts = []
+            for ch in children:
+                cm = ch.get("MountPoint") or ""
+                if cm and cm not in child_mounts:
+                    child_mounts.append(cm)
             dev_path = f"/dev/{dev_id}"
             rdev_path = f"/dev/r{dev_id}"
             size_bytes = int(entry.get("Size") or 0)
             mnt = entry.get("MountPoint") or ""
+            all_mounts = ([mnt] if mnt else []) + [m for m in child_mounts if m != mnt]
             fs_name = (entry.get("Content") or "").upper()
             is_ext = bool(entry.get("OSInternal") is False)
             tag = "[USB Флешка / Внешний]" if is_ext else "[Диск]"
@@ -449,12 +472,34 @@ def _list_macos_sources():
                 "label": f"{tag} {desc}",
                 "device": rdev_path,
                 "mount": mnt,
+                "mounts": all_mounts,
                 "size": size_bytes,
                 "fs": fs_name,
                 "is_usb": is_ext,
                 "is_ssd": not is_ext,
             }
             (usb_items if is_ext else disk_items).append(item)
+            for ch in children:
+                ch_id = ch.get("DeviceIdentifier")
+                ch_mnt = ch.get("MountPoint") or ""
+                ch_sz = int(ch.get("Size") or 0)
+                if not ch_id or not ch_mnt:
+                    continue
+                ch_name = ch.get("VolumeName") or os.path.basename(ch_mnt) or ch_id
+                ch_fs = (ch.get("Content") or "").upper()
+                ch_tag = "[USB Том]" if is_ext else "[Том]"
+                ch_item = {
+                    "kind": "disk",
+                    "label": f"{ch_tag} {ch_name} (/dev/{ch_id}, {format_size(ch_sz)}) [{ch_mnt}]",
+                    "device": f"/dev/r{ch_id}",
+                    "mount": ch_mnt,
+                    "mounts": [ch_mnt],
+                    "size": ch_sz,
+                    "fs": ch_fs,
+                    "is_usb": is_ext,
+                    "is_ssd": not is_ext,
+                }
+                (usb_items if is_ext else disk_items).append(ch_item)
     except Exception:
         pass
     return usb_items, disk_items
@@ -484,6 +529,17 @@ def _list_linux_sources():
         blockdevices = f_blk.result()
         mtp_dirs = f_mtp.result()
 
+    def _collect_descendant_mounts(node) -> list:
+        out = []
+        m = node.get("MOUNTPOINT") or node.get("mountpoint") or ""
+        if m and m not in out:
+            out.append(m)
+        for ch in node.get("children") or []:
+            for cm in _collect_descendant_mounts(ch):
+                if cm not in out:
+                    out.append(cm)
+        return out
+
     def walk(nodes, parent_usb=False, parent_ssd=False):
         for n in nodes:
             name = n.get("NAME") or n.get("name") or ""
@@ -494,6 +550,7 @@ def _list_linux_sources():
             rota = n.get("ROTA") if "ROTA" in n else n.get("rota")
             fstype = (n.get("FSTYPE") or n.get("fstype") or "").upper()
             mnt = n.get("MOUNTPOINT") or n.get("mountpoint") or ""
+            all_mounts = _collect_descendant_mounts(n)
             is_usb = parent_usb or (tran == "usb") or (rm in (True, 1, "1"))
             is_ssd = parent_ssd or (not is_usb and rota in (False, 0, "0"))
             skip_dev = any(name.startswith(pref) for pref in _LINUX_SKIP_BLOCK_PREFIXES)
@@ -511,6 +568,7 @@ def _list_linux_sources():
                     "label": info,
                     "device": f"/dev/{name}",
                     "mount": mnt,
+                    "mounts": all_mounts,
                     "size": size_val,
                     "fs": fstype,
                     "is_usb": is_usb,

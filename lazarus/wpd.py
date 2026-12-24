@@ -189,17 +189,27 @@ def spawn_wpd_worker_process(cfg_file: str):
     return subprocess.Popen(cmd, **kwargs)
 
 
-def spawn_windows_mtp_powershell(ps_file: str):
+def spawn_windows_mtp_powershell(ps_file: str, ps_cfg: str = ""):
     """Launch hidden PowerShell for Shell.Application MTP fallback (de-elevating if Admin)."""
-    from .utils import is_admin
+    from .utils import get_win_system_exe, is_admin
 
-    ps_exe = os.path.join(
-        os.environ.get("SystemRoot", r"C:\Windows"),
-        "System32", "WindowsPowerShell", "v1.0", "powershell.exe",
-    )
-    if not os.path.isfile(ps_exe):
-        ps_exe = "powershell.exe"
-    cmdline = f'"{ps_exe}" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "{ps_file}"'
+    ps_exe = get_win_system_exe(r"WindowsPowerShell\v1.0\powershell.exe")
+    if not ps_exe:
+        raise FileNotFoundError("System32 PowerShell executable not found")
+    ps_args = [
+        ps_exe,
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-WindowStyle",
+        "Hidden",
+        "-File",
+        ps_file,
+    ]
+    if ps_cfg:
+        ps_args.append(ps_cfg)
+    cmdline = subprocess.list2cmdline(ps_args)
 
     if sys.platform.startswith("win") and is_admin():
         try:
@@ -261,7 +271,7 @@ def spawn_windows_mtp_powershell(ps_file: str):
                                         pi = PROCESS_INFORMATION()
                                         try:
                                             ok = advapi32.CreateProcessWithTokenW(
-                                                h_primary_tok, 0, None,
+                                                h_primary_tok, 0, ps_exe,
                                                 ctypes.create_unicode_buffer(cmdline),
                                                 0x08000000, None, None,
                                                 ctypes.byref(si), ctypes.byref(pi),
@@ -281,7 +291,7 @@ def spawn_windows_mtp_powershell(ps_file: str):
     si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
     si.wShowWindow = 0
     return subprocess.Popen(
-        [ps_exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", ps_file],
+        ps_args,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         startupinfo=si,
@@ -643,9 +653,14 @@ def load_win_wpd_module():
         except Exception as exc1:
             err_msgs.append(f"prebundled: {type(exc1).__name__}: {exc1}")
 
-        # Path 2: Runtime generation into a per-user writable directory (never prepend to sys.path!)
+        # Path 2: Runtime generation into a protected directory (never prepend to sys.path!)
         try:
-            base_cache = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
+            from .utils import is_admin
+            if is_admin():
+                prog_data = os.environ.get("ProgramData")
+                base_cache = prog_data if prog_data and os.path.isdir(prog_data) else tempfile.mkdtemp(prefix="lazarus_wpd_")
+            else:
+                base_cache = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
             gen_dir = os.path.join(base_cache, "Lazarus", "wpd_gen")
             os.makedirs(gen_dir, exist_ok=True)
             import comtypes

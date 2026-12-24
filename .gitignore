@@ -9,5 +9,6 @@ dist/
 venv/
 .DS_Store
 *.log
-.lazarus_v5_checkpoint.json
-.lazarus_v5_checkpoint.json.tmp
+.lazarus_v5_checkpoint.json*
+.lazarus_v8_checkpoint.json*
+.lazarus_cp_*.tmp

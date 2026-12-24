@@ -13,6 +13,7 @@ from .carvers import (
 )
 from .classify import classify_extension, ntfs_filetime_to_ym
 from .constants import MAX_VIDEO_SIZE, STREAM_COPY_CHUNK
+from .utils import open_new_binary_nofollow
 
 
 def _apply_ntfs_fixup(rec: bytearray, bytes_per_sector: int = 512) -> bool:
@@ -149,10 +150,12 @@ def scan_ntfs_deleted_mft(
         return 0
 
     bytes_per_sector = struct.unpack_from("<H", boot, 11)[0]
-    sectors_per_cluster = boot[13]
-    if bytes_per_sector not in (512, 1024, 2048, 4096) or sectors_per_cluster == 0:
+    raw_spc = struct.unpack_from("<b", boot, 13)[0]
+    if bytes_per_sector not in (512, 1024, 2048, 4096) or raw_spc == 0:
         return 0
-    cluster_size = bytes_per_sector * sectors_per_cluster
+    cluster_size = (1 << (-raw_spc)) if raw_spc < 0 else (bytes_per_sector * raw_spc)
+    if cluster_size < bytes_per_sector or cluster_size > 2 * 1024 * 1024:
+        return 0
     mft_lcn = struct.unpack_from("<Q", boot, 48)[0]
     raw_rec_size = struct.unpack_from("<b", boot, 64)[0]
     mft_record_size = (1 << (-raw_rec_size)) if raw_rec_size < 0 else raw_rec_size * cluster_size
@@ -299,7 +302,8 @@ def scan_ntfs_deleted_mft(
 
                     aoff += alen
 
-                if is_compressed_or_encrypted or not best_name or real_size < 4096 or real_size > MAX_VIDEO_SIZE:
+                min_mft_size = 64 if resident_data is not None else 512
+                if is_compressed_or_encrypted or not best_name or real_size < min_mft_size or real_size > MAX_VIDEO_SIZE:
                     continue
                 if best_name.startswith(("$", "._")):
                     continue
@@ -338,7 +342,7 @@ def scan_ntfs_deleted_mft(
                 dest_path = out_path_fn(cat, sub, ext.lstrip("."), best_name, head_sample)
                 aborted_mid_write = False
                 try:
-                    with open(dest_path, "wb") as wf:
+                    with open_new_binary_nofollow(dest_path) as wf:
                         if resident_data is not None:
                             wf.write(resident_data)
                         else:
@@ -390,7 +394,7 @@ def scan_ntfs_deleted_mft(
                                 base_no_ext = os.path.splitext(best_name)[0]
                                 prev_path = out_path_fn("Фото", "Превью_RAW", "jpg", f"{base_no_ext}_preview.jpg", prev_jpg[:65536])
                                 try:
-                                    with open(prev_path, "wb") as pf:
+                                    with open_new_binary_nofollow(prev_path) as pf:
                                         pf.write(prev_jpg)
                                     on_found(prev_path, "JPG (RAW)", len(prev_jpg), "Фото")
                                 except OSError:
@@ -407,7 +411,7 @@ def scan_ntfs_deleted_mft(
                                         "Фото", "Превью_из_битых", "jpg", f"{base_no_ext}_preview.jpg", prev_jpg[:65536]
                                     )
                                     try:
-                                        with open(prev_path, "wb") as pf:
+                                        with open_new_binary_nofollow(prev_path) as pf:
                                             pf.write(prev_jpg)
                                         on_found(prev_path, "JPG (Превью)", len(prev_jpg), "Фото")
                                     except OSError:

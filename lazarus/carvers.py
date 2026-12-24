@@ -7,7 +7,7 @@ import struct
 import zipfile
 import zlib
 
-from .classify import extract_exif_year_month, extract_mp4_year_month
+from .classify import compute_file_fingerprint, extract_exif_year_month, extract_mp4_year_month
 from .constants import (
     AUDIO_BRANDS,
     HEIC_BRANDS,
@@ -19,6 +19,7 @@ from .constants import (
     VALID_ISOBMFF_BOXES,
     VIDEO_BRANDS,
 )
+from .utils import open_new_binary_nofollow
 
 # Uniform return marker when a valid carved file is already present in seen_fingerprints
 SKIP_DUPLICATE = "__SKIP_DUP__"
@@ -251,7 +252,7 @@ def _stream_carve_to_disk(f, abs_offset: int, total_size: int, dest_path: str, s
     f.seek(abs_offset)
     remaining = total_size
     try:
-        with open(dest_path, "wb") as wf:
+        with open_new_binary_nofollow(dest_path) as wf:
             while remaining > 0 and not stop_flag.is_set():
                 chunk = f.read(min(STREAM_COPY_CHUNK, remaining))
                 if not chunk:
@@ -384,7 +385,8 @@ def carve_isobmff_64gb(
         if total_size < 16384:
             return None
 
-    fp = hashlib.md5(first[:32] + str(total_size).encode("ascii")).hexdigest()
+    fp_head = _read_header_fast(f, abs_offset, min(65536, total_size), mem_buf, mem_off)
+    fp = compute_file_fingerprint(fp_head, total_size)
     if fp in seen_fingerprints:
         return SKIP_DUPLICATE, cat, ext.upper(), total_size
 
@@ -439,7 +441,8 @@ def carve_riff_media(
     if want_cats is not None and cat not in want_cats:
         return None
 
-    fp = hashlib.md5(hdr[:32] + str(total_size).encode("ascii")).hexdigest()
+    fp_head = _read_header_fast(f, abs_offset, min(65536, total_size), mem_buf, mem_off)
+    fp = compute_file_fingerprint(fp_head, total_size)
     if fp in seen_fingerprints:
         return SKIP_DUPLICATE, cat, ext.upper(), total_size
 
@@ -514,7 +517,8 @@ def carve_ebml_mkv_webm(
     if total_size > MAX_VIDEO_SIZE:
         return None
 
-    fp = hashlib.md5(hdr[:32] + str(total_size).encode("ascii")).hexdigest()
+    fp_head = _read_header_fast(f, abs_offset, min(65536, total_size), mem_buf, mem_off)
+    fp = compute_file_fingerprint(fp_head, total_size)
     if fp in seen_fingerprints:
         return SKIP_DUPLICATE, "Видео", ext.upper(), total_size
 
