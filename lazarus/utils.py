@@ -58,6 +58,10 @@ def atomic_write_text(path: str, content: str, encoding: str = "utf-8"):
         ) as tf:
             tmp_path = tf.name
             tf.write(content)
+        try:
+            os.chmod(tmp_path, 0o644)
+        except OSError:
+            pass
         os.replace(tmp_path, path)
         tmp_path = ""
     finally:

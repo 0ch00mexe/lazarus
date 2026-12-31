@@ -244,8 +244,11 @@ def detect_office_zip_ext(payload: bytes) -> str:
 def _read_header_fast(f, abs_offset: int, size: int, mem_buf=None, mem_off: int = 0) -> bytes:
     if mem_buf is not None and mem_off >= 0 and mem_off + size <= len(mem_buf):
         return mem_buf[mem_off : mem_off + size]
-    f.seek(abs_offset)
-    return f.read(size)
+    try:
+        f.seek(abs_offset)
+        return f.read(size)
+    except OSError:
+        return b""
 
 
 def _stream_carve_to_disk(f, abs_offset: int, total_size: int, dest_path: str, stop_flag) -> bool:
@@ -342,8 +345,11 @@ def carve_isobmff_64gb(
         if mem_buf is not None and 0 <= rel_mem and rel_mem + 16 <= len(mem_buf):
             hdr = mem_buf[rel_mem : rel_mem + 16]
         else:
-            f.seek(cur)
-            hdr = f.read(16)
+            try:
+                f.seek(cur)
+                hdr = f.read(16)
+            except OSError:
+                break
         if len(hdr) < 8:
             break
         size32, btype = struct.unpack(">I4s", hdr[:8])
@@ -369,8 +375,11 @@ def carve_isobmff_64gb(
             if mem_buf is not None and 0 <= rel_mem and rel_mem + probe_len <= len(mem_buf):
                 moov_head = mem_buf[rel_mem : rel_mem + probe_len]
             else:
-                f.seek(cur)
-                moov_head = f.read(probe_len)
+                try:
+                    f.seek(cur)
+                    moov_head = f.read(probe_len)
+                except OSError:
+                    moov_head = b""
             date_folder = extract_mp4_year_month(moov_head)
         cur += box_size
         box_count += 1

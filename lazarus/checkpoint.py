@@ -27,6 +27,10 @@ def save_checkpoint(out_dir: str, payload: dict):
         ) as f:
             tmp = f.name
             json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
+        try:
+            os.chmod(tmp, 0o644)
+        except OSError:
+            pass
         os.replace(tmp, cp)
         tmp = ""
     except OSError:

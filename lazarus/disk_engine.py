@@ -207,6 +207,8 @@ def run_disk_worker(
             cur_offset = start_offset
             cur_read_size = READ_BLOCK_SIZE
             consec_errors = 0
+            last_err_offset = -1
+            same_offset_errors = 0
             bad_sectors_skipped = 0
             t0 = time.monotonic()
             base_offset = cur_offset
@@ -226,7 +228,6 @@ def run_disk_worker(
                     if not chunk:
                         completed_cleanly = True
                         break
-                    consec_errors = 0
                     if cur_read_size < READ_BLOCK_SIZE:
                         cur_read_size = min(READ_BLOCK_SIZE, cur_read_size * 2)
 
@@ -301,12 +302,15 @@ def run_disk_worker(
                             abs_pos = block_offset + sig_idx
                             res = parse_strict_jpeg_buffer(chunk, sig_idx)
                             if res == "NEED_MORE":
-                                f.seek(abs_pos)
-                                big_buf = f.read(4 * 1024 * 1024)
-                                res = parse_strict_jpeg_buffer(big_buf, 0)
-                                if res == "NEED_MORE" and len(big_buf) == 4 * 1024 * 1024:
-                                    big_buf += f.read(MAX_PHOTO_SIZE - len(big_buf))
+                                try:
+                                    f.seek(abs_pos)
+                                    big_buf = f.read(4 * 1024 * 1024)
                                     res = parse_strict_jpeg_buffer(big_buf, 0)
+                                    if res == "NEED_MORE" and len(big_buf) == 4 * 1024 * 1024:
+                                        big_buf += f.read(MAX_PHOTO_SIZE - len(big_buf))
+                                        res = parse_strict_jpeg_buffer(big_buf, 0)
+                                except OSError:
+                                    res = None
                             if res and res != "NEED_MORE":
                                 end_len, payload, date_dir = res
                                 fp = hashlib.md5(payload[:65536] + str(len(payload)).encode("ascii")).hexdigest()
@@ -345,12 +349,15 @@ def run_disk_worker(
                             abs_pos = block_offset + sig_idx
                             res = parse_strict_png_buffer(chunk, sig_idx)
                             if res == "NEED_MORE":
-                                f.seek(abs_pos)
-                                big_buf = f.read(4 * 1024 * 1024)
-                                res = parse_strict_png_buffer(big_buf, 0)
-                                if res == "NEED_MORE" and len(big_buf) == 4 * 1024 * 1024:
-                                    big_buf += f.read(MAX_PHOTO_SIZE - len(big_buf))
+                                try:
+                                    f.seek(abs_pos)
+                                    big_buf = f.read(4 * 1024 * 1024)
                                     res = parse_strict_png_buffer(big_buf, 0)
+                                    if res == "NEED_MORE" and len(big_buf) == 4 * 1024 * 1024:
+                                        big_buf += f.read(MAX_PHOTO_SIZE - len(big_buf))
+                                        res = parse_strict_png_buffer(big_buf, 0)
+                                except OSError:
+                                    res = None
                             if res and res != "NEED_MORE":
                                 end_len, payload = res
                                 fp = hashlib.md5(payload[:65536] + str(len(payload)).encode("ascii")).hexdigest()
@@ -438,6 +445,8 @@ def run_disk_worker(
 
                     cur_offset = next_offset
                     scanned = cur_offset
+                    consec_errors = 0
+                    same_offset_errors = 0
 
                     # Time + byte throttled checkpoint (zero SSD thrashing!)
                     if cur_offset - last_cp_offset >= CHECKPOINT_INTERVAL_BYTES:
@@ -461,22 +470,30 @@ def run_disk_worker(
 
                 except OSError as io_err:
                     consec_errors += 1
+                    if cur_offset == last_err_offset:
+                        same_offset_errors += 1
+                    else:
+                        last_err_offset = cur_offset
+                        same_offset_errors = 1
                     err_no = getattr(io_err, "errno", 0)
                     win_err = getattr(io_err, "winerror", 0)
-                    if consec_errors == 1 and cur_read_size > 1024 * 1024:
+                    if same_offset_errors == 1 and cur_read_size > 1024 * 1024:
                         cur_read_size = 1024 * 1024
                         continue
-                    if consec_errors == 2 and cur_read_size > 65536:
+                    if same_offset_errors == 2 and cur_read_size > 65536:
                         cur_read_size = 65536
                         continue
 
                     bad_sectors_skipped += 1
                     is_disconnect_err = err_no in (6, 19) or win_err in (21, 55, 1167, 433)
+                    if consec_errors >= 25:
+                        stop_reason = "Носитель перестал отвечать (ошибки чтения / USB) · Прогресс сохранён"
+                        break
                     if consec_errors >= 8 or err_no in (5, 6, 19, 22) or win_err in (21, 55, 1117, 1167, 433):
                         skip_step = 32 * 1024 * 1024 if consec_errors < 16 else 128 * 1024 * 1024
                         cur_offset += skip_step
                         if total_size > 0 and cur_offset >= total_size:
-                            if is_disconnect_err:
+                            if is_disconnect_err or consec_errors >= 3:
                                 stop_reason = "Носитель отключился до завершения · Прогресс сохранён"
                             else:
                                 completed_cleanly = True
@@ -503,7 +520,7 @@ def run_disk_worker(
                             except OSError:
                                 f = None
                                 continue
-                        if not reopened and consec_errors >= 25:
+                        if not reopened:
                             stop_reason = "Носитель отключился из-за ошибок чтения · Прогресс сохранён"
                             break
                         cur_read_size = 1024 * 1024

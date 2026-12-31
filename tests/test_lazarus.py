@@ -504,6 +504,52 @@ class TestSecurityAndV821Fixes(unittest.TestCase):
                     self.assertNotIn(top, banned, f"Network import {node.module} in {py}")
                     self.assertFalse(node.module.startswith("urllib.request"), f"urllib.request in {py}")
 
+    def test_disk_worker_no_infinite_loop_on_bad_sector_lookahead(self):
+        import errno
+        from unittest import mock
+
+        # Build a buffer with a truncated JPEG header (triggers NEED_MORE look-ahead)
+        # followed by a bad-sector zone that raises EIO on read.
+        valid_jpg = _make_valid_jpeg(width=128, height=96)
+        trunc_jpg = valid_jpg[:1024]  # SOI + SOF + SOS, no EOI -> NEED_MORE
+        good_chunk = (b"\x00" * 512) + valid_jpg + (b"\x00" * 512) + trunc_jpg
+
+        class _FlakyReader:
+            def __init__(self, _dev, total_size=0):
+                self._pos = 0
+                self._size = len(good_chunk) + 65536
+                self.reads = 0
+
+            def seek(self, off, whence=0):
+                self._pos = off
+                return off
+
+            def read(self, n=-1):
+                self.reads += 1
+                if self.reads > 20:
+                    raise AssertionError("Infinite retry loop detected on bad sector!")
+                if self._pos == 0 and n >= len(good_chunk):
+                    self._pos = len(good_chunk)
+                    return good_chunk
+                if self._pos >= len(good_chunk):
+                    return b""
+                # Look-ahead read starting at trunc_jpg hits a bad sector!
+                raise OSError(errno.EIO, "Input/output error")
+
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = os.path.join(td, "out")
+            os.makedirs(out_dir, exist_ok=True)
+            app = _FakeApp(out_dir)
+            src = {"kind": "disk", "device": "/dev/mock_hdd", "mount": "", "size": len(good_chunk) + 65536}
+            with mock.patch("lazarus.disk_engine.SectorAlignedReader", _FlakyReader):
+                run_disk_worker(app, src, out_dir, {"Фото"}, 0, skip_mft=True, run_deep=True, save_partials=False)
+            self.assertEqual(app.found_count, 1)
+            self.assertGreaterEqual(app.skipped_broken, 1)
+            self.assertIsNotNone(app.finished)
+
 
 if __name__ == "__main__":
     unittest.main()
